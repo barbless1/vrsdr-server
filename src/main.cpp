@@ -1,4 +1,5 @@
-// vrsdr-server: tune SDR++ Server, demodulate one station, record it to WAV.
+// vrsdr-server: tune SDR++ Server, demodulate one station, then stream it to the
+// app, record it to WAV, or both.
 #include <algorithm>
 #include <cmath>
 #include <csignal>
@@ -12,6 +13,8 @@
 
 #include "receiver.h"
 #include "sdrpp_client.h"
+#include "spectrum.h"
+#include "stream_server.h"
 #include "wav_writer.h"
 
 namespace {
@@ -36,7 +39,11 @@ const char* USAGE =
     "  --offset HZ       tune the radio this far below the station\n"
     "                    (default: 100000, or a quarter of the sample rate if smaller)\n"
     "  --seconds S       stop after S seconds of audio (default: until Ctrl+C)\n"
-    "  --out FILE        output file (default vrsdr.wav)\n";
+    "  --listen PORT     stream audio and spectrum to the app on this port (e.g. 5260)\n"
+    "  --bind ADDR       address to listen on (default 0.0.0.0, every interface)\n"
+    "  --fft-size N      spectrum bins, a power of two from 256 to 8192 (default 2048)\n"
+    "  --fps R           spectrum rows per second, 1 to 60 (default 20)\n"
+    "  --out FILE        WAV file (default vrsdr.wav; with --listen, only if given)\n";
 
 struct Options {
     double freq = 0;
@@ -47,7 +54,11 @@ struct Options {
     double offset = 0;
     bool hasOffset = false;
     double seconds = 0;
-    std::string out = "vrsdr.wav";
+    std::string out;         // empty: no WAV file
+    uint16_t listenPort = 0; // 0: no streaming
+    std::string bind = "0.0.0.0";
+    size_t fftSize = 2048;
+    double fps = 20;
 };
 
 double number(const std::string& option, const std::string& text) {
@@ -57,6 +68,12 @@ double number(const std::string& option, const std::string& text) {
         throw std::invalid_argument(option + " needs a number, got '" + text + "'");
     }
     return value;
+}
+
+uint16_t portNumber(const std::string& option, const std::string& text) {
+    const double p = number(option, text);
+    if (p < 1 || p > 65535) { throw std::invalid_argument(option + " must be 1-65535"); }
+    return static_cast<uint16_t>(p);
 }
 
 Options parse(int argc, char** argv) {
@@ -72,10 +89,22 @@ Options parse(int argc, char** argv) {
 
         if (name == "--freq") { o.freq = number(name, value); }
         else if (name == "--host") { o.host = value; }
-        else if (name == "--port") {
-            const double p = number(name, value);
-            if (p < 1 || p > 65535) { throw std::invalid_argument("--port must be 1-65535"); }
-            o.port = static_cast<uint16_t>(p);
+        else if (name == "--port") { o.port = portNumber(name, value); }
+        else if (name == "--listen") { o.listenPort = portNumber(name, value); }
+        else if (name == "--bind") { o.bind = value; }
+        else if (name == "--fft-size") {
+            const double n = number(name, value);
+            const bool powerOfTwo = n == std::floor(n) && n >= Spectrum::MIN_SIZE &&
+                                    n <= Spectrum::MAX_SIZE &&
+                                    (static_cast<size_t>(n) & (static_cast<size_t>(n) - 1)) == 0;
+            if (!powerOfTwo) {
+                throw std::invalid_argument("--fft-size must be a power of two from 256 to 8192");
+            }
+            o.fftSize = static_cast<size_t>(n);
+        }
+        else if (name == "--fps") {
+            o.fps = number(name, value);
+            if (o.fps < 1 || o.fps > 60) { throw std::invalid_argument("--fps must be 1-60"); }
         }
         else if (name == "--bandwidth") { o.bandwidth = number(name, value); }
         else if (name == "--offset") {
@@ -96,6 +125,7 @@ Options parse(int argc, char** argv) {
     if (o.bandwidth < 0 || o.seconds < 0) {
         throw std::invalid_argument("--bandwidth and --seconds cannot be negative");
     }
+    if (o.out.empty() && o.listenPort == 0) { o.out = "vrsdr.wav"; }
     return o;
 }
 
@@ -118,6 +148,10 @@ bool handleControl(const Packet& packet, double& sampleRate) {
 }
 
 int run(const Options& o) {
+    // Listen first, so that a busy port is reported before the radio is touched.
+    std::unique_ptr<StreamServer> server;
+    if (o.listenPort != 0) { server = std::make_unique<StreamServer>(o.bind, o.listenPort); }
+
     SdrppClient client(o.host, o.port);
     Packet packet;
 
@@ -136,22 +170,54 @@ int run(const Options& o) {
     settings.stationOffset = offset;
     settings.bandwidth = o.bandwidth;
     auto receiver = std::make_unique<Receiver>(settings);
-    WavWriter wav(o.out, static_cast<uint32_t>(Receiver::AUDIO_RATE));
+
+    std::unique_ptr<WavWriter> wav;
+    if (!o.out.empty()) {
+        wav = std::make_unique<WavWriter>(o.out, static_cast<uint32_t>(Receiver::AUDIO_RATE));
+    }
+
+    std::unique_ptr<Spectrum> spectrum;
+    stream::Status status;
+    status.audioRate = static_cast<uint32_t>(Receiver::AUDIO_RATE);
+    status.fftSize = static_cast<uint32_t>(o.fftSize);
+    status.stationHz = o.freq;
+    status.centerHz = o.freq - offset;
+    status.spanHz = sampleRate;
+    status.bandwidthHz = static_cast<float>(
+        o.bandwidth > 0 ? o.bandwidth : modeInfo(o.mode).defaultBandwidth);
+    status.dbMin = Spectrum::DB_MIN;
+    status.dbMax = Spectrum::DB_MAX;
+    status.mode = static_cast<uint32_t>(o.mode);
+    if (server) { spectrum = std::make_unique<Spectrum>(o.fftSize, sampleRate, o.fps); }
 
     client.setSampleType(proto::SAMPLE_I16);
     client.setCompression(false);
     client.setFrequency(o.freq - offset);
     client.start();
-    std::printf("Recording %.0f Hz to %s (IQ %.0f S/s, radio at %.0f Hz). Ctrl+C stops.\n",
-                o.freq, o.out.c_str(), sampleRate, o.freq - offset);
-    std::fflush(stdout);
+    std::printf("Receiving %.0f Hz (IQ %.0f S/s, radio at %.0f Hz). Ctrl+C stops.\n",
+                o.freq, sampleRate, o.freq - offset);
+    if (wav) { std::printf("Recording to %s\n", o.out.c_str()); }
+    if (server) { std::printf("Waiting for the app on port %u\n", server->port()); }
 
     // Rounded up so that a tiny --seconds never turns into "no limit".
     const uint64_t limit = static_cast<uint64_t>(std::ceil(o.seconds * Receiver::AUDIO_RATE));
+    uint64_t produced = 0;
+    bool appConnected = false;
     std::vector<dsp::complex_t> iq;
     std::vector<float> audio;
 
-    while (!stopRequested && (limit == 0 || wav.samplesWritten() < limit)) {
+    while (!stopRequested && (limit == 0 || produced < limit)) {
+        if (server) {
+            if (server->service()) {
+                server->sendStatus(status);
+                std::printf("App connected from %s\n", server->clientAddress().c_str());
+            }
+            else if (appConnected && !server->connected()) {
+                std::printf("App disconnected\n");
+            }
+            appConnected = server->connected();
+        }
+
         if (!client.read(packet, stopRequested)) { break; }
 
         if (packet.type == proto::PACKET_BASEBAND) {
@@ -161,10 +227,15 @@ int run(const Options& o) {
             for (float& v : audio) { v *= OUTPUT_GAIN; }
 
             size_t count = audio.size();
-            if (limit > 0) {
-                count = std::min<size_t>(count, limit - wav.samplesWritten());
+            if (limit > 0) { count = std::min<size_t>(count, limit - produced); }
+            produced += count;
+            if (wav) { wav->write(audio.data(), count); }
+            if (server && server->connected()) {
+                server->sendAudio(audio.data(), count);
+                spectrum->process(iq.data(), iq.size(), [&](const std::vector<uint8_t>& row) {
+                    server->sendSpectrum(row);
+                });
             }
-            wav.write(audio.data(), count);
         }
         else if (packet.type == proto::PACKET_BASEBAND_COMPRESSED) {
             throw std::runtime_error("Server sent compressed IQ although compression is off");
@@ -172,19 +243,28 @@ int run(const Options& o) {
         else if (handleControl(packet, sampleRate)) {
             settings.inputSampleRate = sampleRate;
             receiver = std::make_unique<Receiver>(settings);
+            status.spanHz = sampleRate;
+            if (server) {
+                spectrum = std::make_unique<Spectrum>(o.fftSize, sampleRate, o.fps);
+                server->sendStatus(status);
+            }
         }
     }
 
     client.stopAndClose();
-    wav.close();
-    std::printf("Wrote %.1f s of audio to %s\n",
-                wav.samplesWritten() / Receiver::AUDIO_RATE, o.out.c_str());
+    if (wav) {
+        wav->close();
+        std::printf("Wrote %.1f s of audio to %s\n",
+                    wav->samplesWritten() / Receiver::AUDIO_RATE, o.out.c_str());
+    }
     return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0); // messages appear at once, even in a log
+
     // No SA_RESTART: Ctrl+C must interrupt a blocking recv().
     struct sigaction action {};
     action.sa_handler = onSignal;

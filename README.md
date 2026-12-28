@@ -6,30 +6,34 @@ processing so that the headset does not have to.
 
 A file-by-file map of the code is in [INDEX.md](INDEX.md).
 
-## Status: 0.1.0
+## Status: 0.2.0
 
 | Feature | State |
 |---|---|
 | Connect to SDR++ Server and tune | Works |
 | Demodulate AM, USB and LSB | Works |
 | Record to a 48 kHz mono WAV file | Works |
-| Send audio and spectrum to the headset | Not started |
+| Stream audio and spectrum to the app | Works |
+| Godot client script for the app | Works |
 | Change frequency or mode while running | Not started |
+| Spectrum zoom | Not started |
 | Gain control | Not started (set it once in SDR++, see below) |
 | Squelch | Not started |
 
-Tested on Ubuntu 24.04 against a real SDR++ Server fed by a simulated radio.
-**Not yet tested on Fedora or with a physical SDR.**
+Tested on Ubuntu 24.04 against a real SDR++ Server fed by a simulated radio, with the
+client script running in Godot 4.8 without a window. **Not yet tested on Fedora, with a
+physical SDR, on a Quest or over real Wi-Fi.**
 
 ## How it fits together
 
 ```
-SDR -> SDR++ Server -> (localhost:5259) -> vrsdr-server -> WAV file
-                                                           (later: Wi-Fi -> Quest)
+SDR -> SDR++ Server -> (localhost:5259) -> vrsdr-server -> (Wi-Fi:5260) -> Godot app
+                                                        -> WAV file
 ```
 
 SDR++ Server drives the radio and sends raw IQ. vrsdr-server tunes it, then filters and
-demodulates the signal with SDR++'s DSP code. The raw IQ never leaves the machine.
+demodulates the signal with SDR++'s DSP code. The raw IQ never leaves the machine: the
+app receives only audio and spectrum rows, about 1.1 Mbit/s with the default settings.
 
 ## 1. Install SDR++ Server
 
@@ -86,17 +90,19 @@ cmake --build build -j
 The first configure downloads SDR++ at the pinned commit; only its headers are used. To
 reuse the clone from step 1 instead, add `-DSDRPP_DIR=/path/to/SDRPlusPlus`.
 
-Requirements: CMake 3.20+, a C++17 compiler, git, pkg-config and VOLK.
+Requirements: CMake 3.20+, a C++17 compiler, git, pkg-config, VOLK and FFTW (single
+precision). The packages from step 1 cover all of them.
 
 ## 3. Run
 
 ```bash
-sdrpp --server --addr 127.0.0.1      # terminal 1: only this machine can connect
+sdrpp --server --addr 127.0.0.1                        # terminal 1: local access only
 
-./build/vrsdr-server --freq 9700000 --seconds 30 --out station.wav     # terminal 2
+./build/vrsdr-server --freq 9700000 --listen 5260      # terminal 2: stream to the app
 ```
 
-Replace 9700000 with the frequency, in Hz, of a station you can receive.
+Replace 9700000 with the frequency, in Hz, of a station you can receive. To record a file
+instead, use `--seconds 30 --out station.wav` in place of `--listen 5260`.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -104,10 +110,59 @@ Replace 9700000 with the frequency, in Hz, of a station you can receive.
 | `--mode am\|usb\|lsb` | Demodulation | `am` |
 | `--bandwidth HZ` | Channel width: AM 1000–15000, USB/LSB 500–12000 | 10000 / 2800 |
 | `--offset HZ` | How far below the station the radio is tuned | 100000, or a quarter of the sample rate if smaller |
-| `--seconds S` | Length of the recording | until Ctrl+C |
-| `--out FILE` | WAV file to write (holds about 12 hours) | `vrsdr.wav` |
+| `--listen PORT` | Stream to the app on this TCP port | off |
+| `--bind ADDR` | Address to listen on for the app | `0.0.0.0` (every interface) |
+| `--fft-size N` | Spectrum bins, a power of two from 256 to 8192 | `2048` |
+| `--fps R` | Spectrum rows per second, 1 to 60 | `20` |
+| `--seconds S` | Stop after this much audio | until Ctrl+C |
+| `--out FILE` | WAV file to write (holds about 12 hours) | `vrsdr.wav`; with `--listen`, none |
 | `--host HOST` | SDR++ Server address | `127.0.0.1` |
 | `--port PORT` | SDR++ Server port | `5259` |
+
+One app is served at a time, and the newest connection wins, so a headset that went to
+sleep cannot block its own return.
+
+### Check the stream without the app
+
+On another computer with `aplay` (package `alsa-utils`):
+
+```bash
+python3 tools/listen.py --host LAPTOP_ADDRESS | aplay -f S16_LE -r 48000 -c 1
+```
+
+You should hear the station and see the strongest signal printed once a second.
+
+## 4. Use it from Godot
+
+1. Copy `godot/vrsdr_client.gd` into the Godot project.
+2. Add a `Node`, attach the script, and set `host` to the laptop's address.
+3. Add an `AudioStreamPlayer3D` and assign it to `speaker`.
+4. In the Android export preset, enable the **Internet** permission.
+
+With the client node named `VRsdrClient`, a script on its parent can use it like this:
+
+```gdscript
+extends Node3D
+
+@onready var radio: VRsdrClient = $VRsdrClient
+
+func _ready() -> void:
+	radio.status_changed.connect(func(status): print("Station ", status.station_hz, " Hz"))
+	radio.spectrum_received.connect(_on_spectrum_row)
+
+func _on_spectrum_row(row: PackedByteArray) -> void:
+	pass  # one byte per bin, lowest frequency first
+```
+
+| Signal | When |
+|---|---|
+| `connected`, `disconnected` | The link comes and goes; the client retries by itself |
+| `status_changed(status)` | Station, spectrum centre and width, bins and dB scale |
+| `spectrum_received(row)` | About 20 times a second |
+| `audio_received(pcm)` | 16-bit mono at 48 kHz, for example to record a tape |
+
+The client plays the audio itself and keeps at most about 0.3 s waiting: after a network
+stall it skips ahead.
 
 ## Tests
 
@@ -118,10 +173,13 @@ ctest --test-dir build --output-on-failure
 - `receiver`: synthetic IQ at 2 MS/s through the DSP chain. Checks AM, USB and LSB
   audio, rejection of the other sideband and of a neighbouring station, uneven block
   sizes and invalid settings.
+- `stream`: spectrum rows from synthetic IQ (peak position and level), and the app
+  connection: a stalled app, a replaced app, a busy port.
 - `end_to_end`: a simulated radio (a fake `rtl_tcp` server) feeds a real SDR++ Server,
-  and vrsdr-server records from it. Checks tuning, audio, reconnection, Ctrl+C and the
-  error messages. It needs `sdrpp` installed and Python 3, uses a temporary SDR++
-  configuration and needs no hardware.
+  and vrsdr-server records and streams from it. Checks tuning, audio, spectrum,
+  bandwidth, reconnection, Ctrl+C and the error messages. It needs `sdrpp` installed and
+  Python 3, uses a temporary SDR++ configuration and needs no hardware. If `godot` is on
+  the PATH when you configure, it also runs the client script in Godot.
 
 ## Troubleshooting
 
@@ -129,19 +187,23 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `Cannot connect to SDR++ Server` | Start `sdrpp --server`; check `--host` and `--port` |
 | `already has a client` | Disconnect the desktop SDR++ first |
+| `Cannot listen on ...` | Another vrsdr-server is using that port |
+| The app never connects | Use the laptop's network address, not `127.0.0.1`; `sudo firewall-cmd --add-port=5260/tcp`; check the Internet permission |
 | `No data from SDR++ Server (timed out)` | Check the radio is plugged in and `sdrplay` is active, then redo "Choose the radio once" |
 | SDRplay is missing from the source list | `systemctl status sdrplay` |
 | SDR++ Server crashes at startup | It does this when no source module loads; check the install |
 | `libsdrpp_core.so: cannot open shared object file` | Add the `ld.so.conf.d` line above, then `sudo ldconfig` |
 | The desktop SDR++ cannot reach the laptop | `sudo firewall-cmd --add-port=5259/tcp`; some shared Wi-Fi also blocks this |
 
-SDR++ Server has no password. Only let other machines reach it on a network you trust.
+Neither SDR++ Server nor vrsdr-server has a password. Only let other machines reach them
+on a network you trust.
 
 ## Roadmap
 
 1. Receive, demodulate, record (done, 0.1.0)
-2. Stream audio and spectrum over the network, with a Python test client
-3. Control while running: frequency, mode, bandwidth, squelch, gain
+2. Stream audio and spectrum, with a Godot client script (done, 0.2.0)
+3. Control from the app: frequency, mode, bandwidth, squelch, gain, spectrum on/off and
+   zoom
 4. The Quest app, built with Godot (separate project)
 
 ## Licence
