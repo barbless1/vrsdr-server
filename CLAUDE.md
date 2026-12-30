@@ -7,12 +7,15 @@ Read `INDEX.md` (code map, protocol) and `README.md` (install, run) before chang
 ## Setup of the machines
 
 - Development: Arch Linux, Godot 4.8 (the Godot app is a separate project, not in this repo).
-- Radio: a Fedora laptop with an SDRplay RSP1, running SDR++ Server and vrsdr-server.
+- Two radios: an SDRplay RSP1, mainly for shortwave, and a HackRF One for the rest. Both
+  must keep working: gains are reached by role (`ROLES` in `source_controls.cpp`).
+- The radio computer runs SDR++ Server and vrsdr-server: a Fedora laptop (RSP1). The Arch
+  PC has been used with the HackRF.
 - Target headset: Meta Quest 2 (standalone `.apk`).
 
 ## Architecture (as built)
 
-    RSP1 -> SDR++ Server -> localhost:5259 -> vrsdr-server -> Wi-Fi:5260 -> Godot (GDScript)
+    RSP1 or HackRF -> SDR++ Server -> localhost:5259 -> vrsdr-server -> Wi-Fi:5260 -> Godot (GDScript)
 
 - All DSP runs on the laptop. The headset gets 48 kHz audio and spectrum rows.
 - This replaced the first plan (a C++ GDExtension on the headset linking SDR++). Where an
@@ -41,37 +44,33 @@ Read `INDEX.md` (code map, protocol) and `README.md` (install, run) before chang
 - Push back when an idea threatens the Quest 2 frame budget (72 Hz, 13.89 ms). Waterfall:
   one `Image` and one `ImageTexture` updated in place, never recreated per frame.
 - Sending to the app must never block the receive loop.
+- The owner commits and pushes: never do either, only change the files.
 - Update `README.md` and `INDEX.md` with every change.
 - A change to the message format raises the protocol version on both sides.
 - Finish a step with: what now works, the commands to verify it, pass criteria, real traps.
 
 ## State at version 0.3.0
 
-Works: AM, USB, LSB; tuning; bandwidth; squelch and level; LNA gain, IF gain, IF AGC and
+Works: AM, USB, LSB, FM (mono, added after 0.3.0); tuning; bandwidth; squelch and level; LNA gain, IF gain, IF AGC and
 sample rate; spectrum on/off; WAV recording; `godot/vrsdr_client.gd` and
 `godot/control_panel.gd` (XR Tools knobs and buttons).
 
-The owner has heard the radio in the Godot simulation. Tests were written against a
-simulated radio on Ubuntu, with headless Godot. Not yet verified: the 0.3.0 gain controls
-on the physical RSP1, knobs used by hand in VR, anything on a Quest, and the Arch package
-line above. `vrsdr_client.gd` creates new arrays for incoming audio; its cost on the Quest
+The owner has heard the radio in Godot and turned the tuning knob by hand in VR, streamed
+from the Arch PC to the headset (WiVRn): the frequency follows the knob, and a knob held still stays put.
+The tests use a simulated radio and headless
+Godot; `control_panel.gd` has no test in this repository (it needs XR Tools). Not yet
+verified: gain controls on a physical radio (RSP1 or HackRF), the app running on the Quest
+itself, and the server on Fedora. `vrsdr_client.gd` creates new arrays for incoming audio; its cost on the Quest
 has not been measured.
 
-## Next task: broadcast FM
+## Next task: try FM and the gains on a real radio
 
-Add mode `fm` (wide FM, mono first) so FM stations can be heard. No code written yet.
+Mode `fm` and the HackRF gain names are tested with simulated data only. Listen to an FM
+station (`--mode fm`), check the level, then turn `rf_gain` and `if_gain`.
 
-- Reference: `decoder_modules/radio/src/demodulators/wfm.h` in SDR++: IF rate 250 kHz,
-  bandwidth 150 kHz (50 to 250 kHz), deviation = bandwidth / 2, de-emphasis 50 us.
-- Discriminator: `core/src/dsp/demod/quadrature.h`.
-- Trap: the audio resampler in `src/receiver.cpp` assumes upsampling (low-pass cutoff =
-  IF rate / 2). Going from 250 kHz down to 48 kHz it must cut below 24 kHz (about 15 kHz
-  for mono), or the audio aliases.
-- AM and SSB rely on the demodulator's AGC and FM has none: check the FM level against
-  `OUTPUT_GAIN` in `main.cpp`.
-- Places to change: `INDEX.md`, "Where to change things".
-- Tests: add a synthetic FM signal to `tests/test_receiver.cpp` (it only makes AM and
-  carriers today) and check the mode switch end to end.
+- Details and the reasons for the numbers: `INDEX.md`, "Receiver chain".
+- `control_panel.gd` has FM on the mode button and 10 kHz per degree in FM. The owner's
+  scene only has the tuning knob so far: gain and squelch knobs and buttons are to be built.
 
 ## After that
 

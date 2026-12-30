@@ -29,7 +29,8 @@ from listen import (MSG_AUDIO, MSG_ERROR, MSG_LEVEL, MSG_SPECTRUM, MSG_STATUS,  
                     parse_status, peak, read_message, send_command)
 
 IQ_RATE = 2_048_000
-STATION = 7_200_000          # Hz
+STATION = 7_200_000          # Hz, AM
+FM_STATION = 98_000_000      # Hz, with the same tone at 50 kHz deviation
 TONE = 1000                  # Hz, AM modulation of the station
 AUDIO_RATE = 48_000
 FFT_SIZE = 2048
@@ -37,7 +38,7 @@ BIN_HZ = IQ_RATE / FFT_SIZE
 
 
 class FakeRadio:
-    """Speaks just enough rtl_tcp to act as a radio receiving one AM station.
+    """Speaks just enough rtl_tcp to act as a radio receiving an AM and an FM station.
 
     Data goes out in 10 ms blocks, each a whole number of cycles of any multiple of
     100 Hz, so one block can be repeated for ever."""
@@ -75,7 +76,8 @@ class FakeRadio:
 
     def _block(self, center, rate):
         if (center, rate) not in self.blocks:
-            offset = STATION - center
+            is_fm = abs(FM_STATION - center) < rate / 2
+            offset = (FM_STATION if is_fm else STATION) - center
             if abs(offset) >= rate / 2:  # out of the received spectrum: no station
                 self.blocks[center, rate] = bytes([128]) * (rate // 100 * 2)
                 return self.blocks[center, rate]
@@ -84,6 +86,9 @@ class FakeRadio:
                 t = n / rate
                 envelope = 0.4 * (1 + 0.5 * math.sin(2 * math.pi * TONE * t))
                 phase = 2 * math.pi * offset * t
+                if is_fm:
+                    envelope = 0.4
+                    phase -= 50_000 / TONE * math.cos(2 * math.pi * TONE * t)
                 samples.append(round(128 + 127 * envelope * math.cos(phase)))
                 samples.append(round(128 + 127 * envelope * math.sin(phase)))
             self.blocks[center, rate] = bytes(samples)
@@ -304,6 +309,12 @@ def check_controls(start_server, radio):
     assert app.send("frequency", STATION) == []
     wait_for(lambda: (1, STATION - 100_000) in radio.received, "the radio to come back")
 
+    # Below 110 kHz the usual offset would put the radio at a negative frequency.
+    assert app.send("frequency", 50_000) == []
+    assert app.status["center_hz"] == 10_000, app.status
+    assert app.send("frequency", 5_000), "5 kHz was accepted"
+    assert app.send("frequency", STATION) == []
+
     # USB, 500 Hz below the carrier: the carrier and upper sideband become 500 and 1500 Hz.
     assert app.send("squelch", None) == []
     assert app.send("mode", "usb") == []
@@ -339,7 +350,7 @@ def check_controls(start_server, radio):
     app.wait(lambda: app.status["span_hz"] == IQ_RATE, "the old sample rate")
 
     for command, value, extra in (("control", 1, {"id": "warp_drive"}), ("volume", 3, {}),
-                                  ("mode", "fm", {}), ("frequency", "loud", {}),
+                                  ("mode", "dab", {}), ("frequency", "loud", {}),
                                   ("squelch", 20, {}), ("spectrum", 1, {})):
         assert app.send(command, value, **extra), f"{command} {value} was accepted"
 
@@ -350,8 +361,95 @@ def check_controls(start_server, radio):
     stop(process)
 
 
+def check_fm(start_server, radio):
+    print("8. broadcast FM")
+
+    def check_audio(app, what):
+        samples, rows, _ = app.listen()
+        peak_level = max(map(abs, samples))
+        assert share(samples, TONE) > 0.95, f"{what}: share {share(samples, TONE):.3f}"
+        # 50 of 75 kHz deviation, de-emphasis at 1 kHz, OUTPUT_GAIN.
+        assert abs(peak_level - 0.318) < 0.05, f"{what}: peak {peak_level:.3f}"
+        return rows
+
+    # From an AM station to an FM one and back.
+    port = free_port()
+    process = start_server(port)
+    app = AppLink(port)
+    app.wait(lambda: app.status["controls"], "the radio's controls")
+    assert app.send("mode", "fm") == []
+    assert app.send("frequency", FM_STATION) == []
+    status = app.status
+    assert (status["mode"], status["bandwidth_hz"]) == ("fm", 150_000), status
+    assert (status["bandwidth_min_hz"], status["bandwidth_max_hz"]) == (50_000, 250_000), status
+    wait_for(lambda: radio.center == FM_STATION - 100_000, "the radio to retune")
+    check_audio(app, "FM")
+    assert app.send("bandwidth", 200_000) == []
+    check_audio(app, "FM, wider")
+
+    # At 250 kS/s the channel only fits closer to the centre, and 200 kHz still does.
+    rates = app.control("sample_rate")["options"]
+    before = app.control("sample_rate")["value"]
+    low = next(i for i, name in enumerate(rates) if name.startswith("250"))
+    assert app.send("control", low, id="sample_rate") == []
+    app.wait(lambda: app.status["span_hz"] == 250_000, "the new sample rate")
+    wait_for(lambda: radio.center == FM_STATION - 12_500, "the radio to move closer")
+    assert app.status["bandwidth_hz"] == 200_000, app.status
+    check_audio(app, "FM at 250 kS/s")
+    # Near the edge a narrow channel fits and a wide one does not: the radio moves.
+    assert app.send("bandwidth", 50_000) == []
+    assert app.send("frequency", FM_STATION + 70_000) == []
+    assert app.status["center_hz"] == FM_STATION - 12_500, app.status
+    assert app.send("bandwidth", 250_000) == [], "a wider channel was refused"
+    assert app.status["center_hz"] == FM_STATION + 70_000, app.status
+    assert app.send("bandwidth", 300_000), "300 kHz was accepted"
+    assert app.send("frequency", FM_STATION) == []
+    assert app.send("mode", "am") == []
+    assert app.send("mode", "fm") == []
+    assert app.status["bandwidth_hz"] == 150_000, app.status
+    check_audio(app, "FM chosen at 250 kS/s")
+    assert app.send("control", before, id="sample_rate") == []
+    app.wait(lambda: app.status["span_hz"] == IQ_RATE, "the old sample rate")
+
+    assert app.send("mode", "am") == []
+    assert app.send("frequency", STATION) == []
+    wait_for(lambda: radio.center == STATION - 100_000, "the radio to come back")
+    assert app.status["bandwidth_hz"] == 10_000, app.status
+    assert share(app.listen()[0], TONE) > 0.95, "AM after FM"
+    app.sock.close()
+    stop(process)
+
+    # Started in FM from the command line.
+    process = start_server(port := free_port(), "--freq", str(FM_STATION), "--mode", "fm")
+    app = AppLink(port)
+    check_audio(app, "--mode fm")
+    app.sock.close()
+    stop(process)
+
+
+def check_godot_silence(godot, project):
+    print("11. the Godot client: gives up on a server that went silent")
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(20)
+        app = subprocess.Popen(
+            [godot, "--headless", "--path", project, "--script", "res://godot_client_test.gd",
+             "--", str(server.getsockname()[1])],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            first, _ = server.accept()  # and then sends nothing
+            began = time.monotonic()
+            second, _ = server.accept()
+            waited = time.monotonic() - began
+            first.close()
+            second.close()
+        finally:
+            app.kill()
+            app.wait()
+    assert 5 < waited < 12, f"reconnected after {waited:.1f} s"
+
+
 def check_godot_controls(godot, start_server, radio, project):
-    print("9. every setting through the Godot client")
+    print("10. every setting through the Godot client")
     port = free_port()
     process = start_server(port)
     radio.received.clear()
@@ -440,7 +538,7 @@ def check_streaming(start_server, root):
 
 
 def check_godot(godot, start_server, root, project):
-    print("8. the Godot client: server starts late, restarts, then stalls")
+    print("9. the Godot client: server starts late, restarts, then stalls")
     port = free_port()
     with open(os.path.join(root, "godot.log"), "w+") as log:
         app = subprocess.Popen(
@@ -503,6 +601,9 @@ def main():
         result = run("--seconds", "1", "--out", os.path.join(root, "none.wav"))
         assert result.returncode == 1 and "Cannot connect" in result.stderr, result.stderr
 
+        result = run("--freq", "93", "--seconds", "1")
+        assert result.returncode == 2 and "in Hz" in result.stderr, result.stderr
+
         log_path = os.path.join(root, "sdrpp.log")
         with open(log_path, "w") as log:
             server = subprocess.Popen(
@@ -558,6 +659,7 @@ def main():
             try:
                 check_streaming(start_server, root)
                 check_controls(start_server, radio)
+                check_fm(start_server, radio)
 
                 listen_port = free_port()
                 result = run("--listen", str(listen_port), "--seconds", "1")
@@ -572,6 +674,7 @@ def main():
                     project = make_godot_project(root)
                     check_godot(args.godot, start_server, root, project)
                     check_godot_controls(args.godot, start_server, radio, project)
+                    check_godot_silence(args.godot, project)
             finally:
                 for process in started:
                     process.kill()

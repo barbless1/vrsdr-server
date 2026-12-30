@@ -13,6 +13,14 @@ constexpr double AGC_ATTACK = 50.0;
 constexpr double AGC_DECAY = 5.0;
 constexpr double AM_DC_BLOCK = 100.0;
 
+// Broadcast FM. SDR++ uses half the bandwidth as deviation; a fixed one keeps the
+// volume the same at every bandwidth. 75 kHz comes out as full scale.
+constexpr double FM_DEVIATION = 75000.0;
+constexpr double FM_DEEMPHASIS = 50e-6; // Europe; 75e-6 in the Americas
+// Same filter as SDR++'s BroadcastFM: removes the 19 kHz pilot and what is above it.
+constexpr double FM_AUDIO_CUTOFF = 15000.0;
+constexpr double FM_AUDIO_TRANSITION = 4000.0;
+
 // The squelch closes once the level stays HYSTERESIS below the threshold for HANG.
 constexpr float SQUELCH_HYSTERESIS_DB = 2.0f;
 constexpr double SQUELCH_HANG_SECONDS = 0.3;
@@ -20,6 +28,7 @@ constexpr double SQUELCH_HANG_SECONDS = 0.3;
 
 ModeInfo modeInfo(Mode mode) {
     if (mode == Mode::AM) { return { 15000.0, 10000.0, 1000.0, 15000.0 }; }
+    if (mode == Mode::FM) { return { 250000.0, 150000.0, 50000.0, 250000.0 }; }
     return { 24000.0, 2800.0, 500.0, 12000.0 }; // USB and LSB
 }
 
@@ -59,6 +68,11 @@ Receiver::Receiver(const ReceiverSettings& s) : current(s) {
         am->init(nullptr, dsp::demod::AM<float>::AUDIO, bandwidth, AGC_ATTACK / rate,
                  AGC_DECAY / rate, AM_DC_BLOCK / rate, rate);
     }
+    else if (s.mode == Mode::FM) {
+        fm = std::make_unique<dsp::demod::Quadrature>();
+        fm->init(nullptr, FM_DEVIATION, rate);
+        deemphasis.init(nullptr, FM_DEEMPHASIS, rate);
+    }
     else {
         ssb = std::make_unique<dsp::demod::SSB<float>>();
         const auto side = (s.mode == Mode::USB) ? dsp::demod::SSB<float>::USB
@@ -66,12 +80,15 @@ Receiver::Receiver(const ReceiverSettings& s) : current(s) {
         ssb->init(nullptr, side, bandwidth, rate, AGC_ATTACK / rate, AGC_DECAY / rate);
     }
 
-    // Upsample to 48 kHz with the filter SDR++'s RationalResampler would design.
-    // (That class shifts by a negative amount when upsampling: undefined behaviour.)
+    // To 48 kHz. AM and SSB go up, with the filter SDR++'s RationalResampler would
+    // design. (That class shifts by a negative amount when upsampling: undefined
+    // behaviour.) FM goes down, so its filter must also stop what would alias.
     const int common = std::gcd(static_cast<int>(rate), static_cast<int>(AUDIO_RATE));
     const int interp = static_cast<int>(AUDIO_RATE) / common;
     const int decim = static_cast<int>(rate) / common;
-    audioTaps = dsp::taps::lowPass(rate / 2.0, rate / 20.0, rate * interp);
+    const double cutoff = fm ? FM_AUDIO_CUTOFF : rate / 2.0;
+    const double transition = fm ? FM_AUDIO_TRANSITION : rate / 20.0;
+    audioTaps = dsp::taps::lowPass(cutoff, transition, rate * interp);
     for (unsigned int i = 0; i < audioTaps.size; i++) { audioTaps.taps[i] *= static_cast<float>(interp); }
     resampler.init(nullptr, interp, decim, audioTaps);
 
@@ -95,7 +112,7 @@ void Receiver::setBandwidth(double hz) {
     vfo.setBandwidth(next.bandwidth);
     vfo.setOffset(channelOffset);
     if (am) { am->setBandwidth(next.bandwidth); }
-    else { ssb->setBandwidth(next.bandwidth); }
+    else if (ssb) { ssb->setBandwidth(next.bandwidth); }
     current = next;
 }
 
@@ -137,6 +154,10 @@ void Receiver::process(const dsp::complex_t* iq, size_t count, std::vector<float
         if (n > 0) {
             if (am) {
                 am->process(n, channel.data(), demodulated.data());
+            }
+            else if (fm) {
+                fm->process(n, channel.data(), demodulated.data());
+                deemphasis.process(n, demodulated.data(), demodulated.data());
             }
             else {
                 ssb->process(n, channel.data(), demodulated.data());

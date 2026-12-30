@@ -41,6 +41,11 @@ struct List {
         raw(&value, 4);
         return *this;
     }
+    List& real(float value) {
+        bytes.push_back(3);
+        raw(&value, 4);
+        return *this;
+    }
     List& text(const std::string& value) {
         const uint16_t length = static_cast<uint16_t>(value.size());
         bytes.push_back(4);
@@ -51,7 +56,8 @@ struct List {
 };
 
 constexpr uint8_t BEGIN_DISABLED = 0x02, END_DISABLED = 0x03, COMBO = 0x80, BUTTON = 0x81,
-                  LEFT_LABEL = 0x87, SLIDER_INT = 0x88, CHECKBOX = 0x8B;
+                  LEFT_LABEL = 0x87, SLIDER_INT = 0x88, SLIDER_FLOAT_WITH_STEPS = 0x89,
+                  CHECKBOX = 0x8B;
 
 List sdrplayMenu() {
     List m;
@@ -71,6 +77,20 @@ List sdrplayMenu() {
         .number(0).number(0);
     m.step(END_DISABLED);
     m.step(CHECKBOX).text("IF AGC##sdrplay_agcSDRplay Source").flag(true);
+    return m;
+}
+
+List hackrfMenu() {
+    List m;
+    m.step(COMBO).text("##_hackrf_sr_sel_HackRF").number(0).text(std::string("4MHz\0002MHz\0", 10))
+        .number(-1);
+    m.step(LEFT_LABEL).text("LNA Gain");
+    m.step(SLIDER_FLOAT_WITH_STEPS).text("##_hackrf_lna_HackRF").real(16).real(0).real(40).real(8)
+        .number(0);
+    m.step(LEFT_LABEL).text("VGA Gain");
+    m.step(SLIDER_FLOAT_WITH_STEPS).text("##_hackrf_vga_HackRF").real(20).real(0).real(62).real(2)
+        .number(0);
+    m.step(CHECKBOX).text("Amp Enabled##_hackrf_amp_HackRF").flag(false);
     return m;
 }
 
@@ -126,6 +146,22 @@ int main() {
           "action for a slider");
     const auto toggle = controlAction(*agc, 0);
     check(toggle[toggle.size() - 2] == 1 && toggle.back() == 0, "action for a toggle");
+
+    // HackRF: gains in dB, in steps.
+    const List hackrf = hackrfMenu();
+    const auto others = parseControls(hackrf.bytes.data(), hackrf.bytes.size());
+    const Control* rf = find(others, "rf_gain");
+    const Control* vga = find(others, "if_gain");
+    check(others.size() == 4 && rf && vga && find(others, "sample_rate"), "HackRF roles");
+    if (rf && vga) {
+        check(rf->name == "LNA Gain" && rf->isFloat && rf->valueAt(0.5) == 24 && rf->valueAt(1) == 40,
+              "HackRF gain from a knob");
+        check(rf->checked(13) == 16 && vga->checked(99) == 62, "values land on a step");
+        const auto change = controlAction(*rf, 24);
+        float sent;
+        std::memcpy(&sent, &change[change.size() - 4], 4);
+        check(change[change.size() - 5] == 3 && sent == 24.0f, "a float slider is sent a float");
+    }
 
     bool malformed = false;
     try {

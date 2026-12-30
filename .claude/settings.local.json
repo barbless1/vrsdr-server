@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "additionalDirectories": [
+      "/home/nole/VRsdr/test_godot"
+    ]
+  }
+}

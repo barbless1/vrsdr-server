@@ -16,7 +16,12 @@ namespace {
 
 constexpr double USABLE_SPAN = 0.45; // of the sample rate, each side of the centre
 constexpr auto REPLY_TIMEOUT = std::chrono::seconds(2);
-constexpr const char* MODE_NAMES[] = { "am", "usb", "lsb" };
+constexpr const char* MODE_NAMES[] = { "am", "usb", "lsb", "fm" }; // in Mode's order
+
+// Where the channel lies around the station, in bandwidths: its centre.
+double channelSide(Mode mode) {
+    return mode == Mode::USB ? 0.5 : mode == Mode::LSB ? -0.5 : 0.0;
+}
 
 double numberFrom(const json& j, const char* what) {
     if (!j.is_number()) { throw std::invalid_argument(std::string(what) + " needs a number"); }
@@ -27,14 +32,27 @@ double numberFrom(const json& j, const char* what) {
 
 Radio::Radio(SdrppClient& sdr, const RadioConfig& config, double sampleRate)
     : sdr(sdr), config(config), sampleRate(sampleRate), stationHz(config.station) {
-    const double offset = config.offset ? *config.offset : defaultOffset();
+    checkStation(stationHz);
+    const double bandwidth =
+        config.bandwidth > 0 ? config.bandwidth : modeInfo(config.mode).defaultBandwidth;
+    const double offset =
+        config.offset ? *config.offset : defaultOffset(bandwidth, config.mode);
     centerHz = stationHz - offset;
     rebuild(config.mode, config.bandwidth);
 }
 
-double Radio::defaultOffset() const {
-    // Beside the station, to keep it away from the radio's DC spike.
-    return std::min(100000.0, sampleRate / 4.0);
+void Radio::checkStation(double hz) {
+    if (!(hz >= MIN_HZ && hz <= MAX_HZ)) {
+        throw std::invalid_argument("frequency must be 10 kHz to 2 GHz");
+    }
+}
+
+double Radio::defaultOffset(double bandwidth, Mode mode) const {
+    // Beside the station, to keep it away from the radio's DC spike, but no further
+    // than lets the whole channel fit (FM is wide), and never below what a radio can
+    // tune to (stations under 110 kHz).
+    const double room = USABLE_SPAN * sampleRate - (channelSide(mode) + 0.5) * bandwidth;
+    return std::min({ 100000.0, sampleRate / 4.0, std::max(0.0, room), stationHz - MIN_HZ });
 }
 
 // Replaces the receiver and spectrum; used at start and when mode or rate change.
@@ -92,14 +110,13 @@ std::vector<std::string> Radio::runCommands() {
 
 // Whether the station can be received at this offset without retuning the radio.
 bool Radio::fits(double offset, double bandwidth, Mode mode) const {
-    const double side = mode == Mode::USB ? 0.5 : mode == Mode::LSB ? -0.5 : 0.0;
-    return std::abs(offset + side * bandwidth) + bandwidth / 2.0 <= USABLE_SPAN * sampleRate;
+    return std::abs(offset + channelSide(mode) * bandwidth) + bandwidth / 2.0 <= USABLE_SPAN * sampleRate;
 }
 
 // Retunes the radio if the station, received like this, would leave the spectrum.
 void Radio::keepInSpectrum(double bandwidth, Mode mode) {
     if (fits(stationHz - centerHz, bandwidth, mode)) { return; }
-    centerHz = stationHz - defaultOffset();
+    centerHz = stationHz - defaultOffset(bandwidth, mode);
     sdr.setFrequency(centerHz);
 }
 
@@ -126,24 +143,39 @@ std::string Radio::apply(const std::string& text) {
     try {
         if (what == "frequency") {
             const double hz = numberFrom(value, "frequency");
-            if (!(hz >= MIN_HZ && hz <= MAX_HZ)) {
-                throw std::invalid_argument("frequency must be 10 kHz to 2 GHz");
-            }
+            checkStation(hz);
             tune(hz);
         }
         else if (what == "mode") {
             const auto name = std::find(std::begin(MODE_NAMES), std::end(MODE_NAMES), value);
             if (name == std::end(MODE_NAMES)) {
-                throw std::invalid_argument("mode must be am, usb or lsb");
+                throw std::invalid_argument("mode must be am, usb, lsb or fm");
             }
             const Mode mode = static_cast<Mode>(name - std::begin(MODE_NAMES));
             if (mode != receiver->settings().mode) {
+                if (sampleRate < modeInfo(mode).ifSampleRate) { // before retuning anything
+                    throw std::invalid_argument("The radio's sample rate is too low for " +
+                                                std::string(*name));
+                }
                 keepInSpectrum(modeInfo(mode).defaultBandwidth, mode);
                 rebuild(mode, 0);
             }
         }
         else if (what == "bandwidth") {
-            receiver->setBandwidth(numberFrom(value, "bandwidth"));
+            const double hz = numberFrom(value, "bandwidth");
+            const Mode mode = receiver->settings().mode;
+            const ModeInfo info = modeInfo(mode);
+            const double next = hz > 0 ? hz : info.defaultBandwidth;
+            if (next < info.minBandwidth || next > info.maxBandwidth) { // before retuning
+                throw std::invalid_argument("Bandwidth is out of range for this mode");
+            }
+            // A wider channel can stick out of the spectrum; the narrower of the two
+            // always fits, so the receiver never sees an impossible combination.
+            const double old = receiver->settings().bandwidth;
+            if (next < old) { receiver->setBandwidth(next); }
+            keepInSpectrum(next, mode);
+            receiver->setStationOffset(stationHz - centerHz);
+            receiver->setBandwidth(next);
         }
         else if (what == "squelch") {
             if (value.is_null()) { squelch.reset(); }
@@ -216,9 +248,18 @@ void Radio::sampleRateChanged(double rate) {
     if (rate == sampleRate) { return; }
     sampleRate = rate;
     changed = true;
-    const ReceiverSettings now = receiver->settings();
-    keepInSpectrum(now.bandwidth, now.mode);
-    rebuild(now.mode, now.bandwidth);
+    // A narrower spectrum may not hold a wide FM channel, or FM at all.
+    Mode mode = receiver->settings().mode;
+    double bandwidth = receiver->settings().bandwidth;
+    if (mode == Mode::FM && rate < modeInfo(mode).ifSampleRate) {
+        mode = Mode::AM;
+        bandwidth = modeInfo(mode).defaultBandwidth;
+    }
+    else if (bandwidth > 2 * USABLE_SPAN * rate) {
+        bandwidth = modeInfo(mode).defaultBandwidth;
+    }
+    keepInSpectrum(bandwidth, mode);
+    rebuild(mode, bandwidth);
 }
 
 void Radio::widgetListReceived(const uint8_t* data, size_t size) {

@@ -91,10 +91,17 @@ constexpr Role ROLES[] = {
     { "##sdrplay_bw", "radio_bandwidth", "Bandwidth" },
     { "##sdrplay_ifmode", "if_mode", "IF Mode" },
     { "##sdrplay_dev", "device", "Device" },
+    { "##_hackrf_lna_", "rf_gain", "LNA Gain" },
+    { "##_hackrf_vga_", "if_gain", "VGA Gain" },
+    { "##_hackrf_sr_sel_", "sample_rate", "Sample Rate" },
+    { "##_hackrf_bw_sel_", "radio_bandwidth", "Bandwidth" },
+    { "##_hackrf_dev_sel_", "device", "Device" },
     { "##_gain_select_", "rf_gain", "Gain" },        // RTL-TCP
     { "##_rtlsdr_gain_", "rf_gain", "Gain" },        // RTL-SDR
     { "Tuner AGC", "agc", "Tuner AGC" },             // RTL-TCP and RTL-SDR
     { "##_rtltcp_sr_", "sample_rate", "Sample Rate" }, // RTL-TCP
+    { "##_rtlsdr_sr_sel_", "sample_rate", "Sample Rate" }, // RTL-SDR
+    { "##_rtlsdr_dev_sel_", "device", "Device" },          // RTL-SDR
 };
 
 // SDR++'s own source selector: not a setting of the radio.
@@ -132,8 +139,9 @@ double Control::checked(double requested) const {
         }
         return requested;
     }
-    const double v = std::clamp(requested, std::min(min, max), std::max(min, max));
-    return isFloat ? v : std::round(v);
+    double v = requested;
+    if (step > 0) { v = min + std::round((v - min) / step) * step; }
+    return std::clamp(v, std::min(min, max), std::max(min, max));
 }
 
 std::vector<Control> parseControls(const uint8_t* data, size_t size) {

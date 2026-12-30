@@ -46,6 +46,25 @@ std::vector<dsp::complex_t> synthesize(const std::vector<Signal>& signals, doubl
     return iq;
 }
 
+struct FmTone {
+    double frequency; // Hz
+    double deviation; // Hz
+};
+
+// Adds an FM station, modulated by the sum of the tones, to iq.
+void addFm(std::vector<dsp::complex_t>& iq, double frequency, double amplitude,
+           const std::vector<FmTone>& tones) {
+    for (size_t i = 0; i < iq.size(); i++) {
+        const double t = i / IQ_RATE;
+        double phase = 2 * PI * frequency * t;
+        for (const FmTone& tone : tones) {
+            phase -= tone.deviation / tone.frequency * std::cos(2 * PI * tone.frequency * t);
+        }
+        iq[i].re += static_cast<float>(amplitude * std::cos(phase));
+        iq[i].im += static_cast<float>(amplitude * std::sin(phase));
+    }
+}
+
 std::vector<float> demodulate(Mode mode, const std::vector<dsp::complex_t>& iq,
                               const std::vector<size_t>& chunks) {
     ReceiverSettings settings;
@@ -158,6 +177,66 @@ void testLiveChanges() {
           receiver.settings().stationOffset);
 }
 
+void testFm() {
+    const std::vector<size_t> whole = { 65536 };
+    const size_t length = static_cast<size_t>(IQ_RATE * 1.6);
+    const auto amplitude = [](const std::vector<float>& audio, double frequency) {
+        return std::sqrt(2.0 * tonePower(audio, frequency));
+    };
+    // What 50 us de-emphasis leaves of a tone.
+    const auto deemphasized = [](double frequency) {
+        return 1.0 / std::sqrt(1.0 + std::pow(2 * PI * frequency * 50e-6, 2));
+    };
+
+    // Full deviation, with an equally strong station 300 kHz higher.
+    std::vector<dsp::complex_t> iq(length, { 0.0f, 0.0f });
+    addFm(iq, STATION, 0.3, { { 1000, 75e3 } });
+    addFm(iq, STATION + 300e3, 0.3, { { 400, 75e3 } });
+    const auto audio = demodulate(Mode::FM, iq, whole);
+    expectTone("FM rejects the neighbouring station", audio, 1000, 400);
+    check(std::abs(amplitude(audio, 1000) - deemphasized(1000)) < 0.03,
+          "75 kHz deviation is full scale", amplitude(audio, 1000));
+
+    const auto uneven = demodulate(Mode::FM, iq, { 1, 7, 4096, 333, 200000, 2, 65537 });
+    expectTone("FM with uneven input blocks", uneven, 1000, 400);
+    check(std::abs(static_cast<long>(uneven.size()) - static_cast<long>(audio.size())) <= 2,
+          "same number of samples either way", static_cast<double>(uneven.size()));
+
+    // A stereo station: 19 kHz pilot, and a 40 kHz component of the stereo
+    // difference signal, which would alias to 8 kHz.
+    iq.assign(length, { 0.0f, 0.0f });
+    addFm(iq, STATION, 0.3, { { 1000, 30e3 }, { 19000, 7.5e3 }, { 40000, 20e3 } });
+    const auto stereo = demodulate(Mode::FM, iq, whole);
+    expectTone("FM stereo station in mono", stereo, 1000, 8000);
+    const double pilot = tonePower(stereo, 19000) / tonePower(stereo, 1000);
+    check(pilot < 1e-6, "pilot / wanted power", pilot);
+
+    iq.assign(length, { 0.0f, 0.0f });
+    addFm(iq, STATION, 0.3, { { 1000, 20e3 }, { 10000, 20e3 } });
+    const auto treble = demodulate(Mode::FM, iq, whole);
+    const double ratio = amplitude(treble, 10000) / amplitude(treble, 1000);
+    const double ideal = deemphasized(10000) / deemphasized(1000);
+    check(std::abs(ratio / ideal - 1.0) < 0.1, "de-emphasis at 10 kHz", ratio);
+
+    // The volume must not depend on the bandwidth. 250 kHz is the IF rate itself.
+    iq.assign(length, { 0.0f, 0.0f });
+    addFm(iq, STATION, 0.3, { { 1000, 30e3 } });
+    ReceiverSettings settings;
+    settings.mode = Mode::FM;
+    settings.inputSampleRate = IQ_RATE;
+    settings.stationOffset = STATION;
+    Receiver receiver(settings);
+    check(receiver.settings().bandwidth == 150e3, "FM default bandwidth",
+          receiver.settings().bandwidth);
+    for (const double bandwidth : { 100e3, 250e3, 0.0 }) {
+        receiver.setBandwidth(bandwidth);
+        std::vector<float> out;
+        receiver.process(iq.data(), iq.size(), out);
+        check(std::abs(amplitude(out, 1000) - 0.4 * deemphasized(1000)) < 0.02,
+              "same volume at another bandwidth", amplitude(out, 1000));
+    }
+}
+
 void expectRejected(const char* what, ReceiverSettings settings) {
     bool threw = false;
     try {
@@ -192,6 +271,7 @@ int main() {
           "same number of samples either way", static_cast<double>(uneven.size()));
 
     testLiveChanges();
+    testFm();
 
     std::printf("-- invalid settings\n");
     ReceiverSettings bad;
@@ -204,6 +284,11 @@ int main() {
     bad.bandwidth = 0;
     bad.inputSampleRate = 8000;
     expectRejected("IQ rate too low", bad);
+
+    bad.inputSampleRate = 200e3; // enough for AM
+    bad.stationOffset = 0;
+    bad.mode = Mode::FM;
+    expectRejected("IQ rate too low for FM", bad);
 
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;

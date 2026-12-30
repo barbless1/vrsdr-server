@@ -30,6 +30,7 @@ const MSG_COMMAND := 1
 const MAX_MESSAGE := 1 << 20
 const SEND_INTERVAL := 0.05      # knobs move every frame: send 20 times a second
 const RETRY_SECONDS := 2.0
+const SILENCE_SECONDS := 6.0     # the server never pauses this long: the link is dead
 const BUFFER_SECONDS := 0.4      # size of Godot's audio buffer
 const CUSHION_SECONDS := 0.1     # audio collected before playback starts again
 const MAX_DELAY_SECONDS := 0.3   # further behind than this, audio is skipped
@@ -53,6 +54,7 @@ var _online := false
 var _filling := true
 var _skips := 0
 var _retry_in := 0.0
+var _silence := 0.0     # seconds since the last data
 var _pending := {}      # setting -> command waiting to be sent
 var _send_wait := 0.0
 var _sequence := 0      # number of the last command sent
@@ -91,7 +93,7 @@ func tune_by(delta_hz: float) -> void:
 		set_frequency(_frequency + delta_hz)
 
 
-## "am", "usb" or "lsb".
+## "am", "usb", "lsb" or "fm" (broadcast, mono).
 func set_mode(mode: String) -> void:
 	_send("mode", {"set": "mode", "value": mode})
 
@@ -201,8 +203,13 @@ func _process(delta: float) -> void:
 	if state == StreamPeerTCP.STATUS_CONNECTED:
 		if not _online:
 			_online = true
+			_silence = 0.0
 			connected.emit()
+		_silence = 0.0 if _tcp.get_available_bytes() > 0 else _silence + delta
 		_receive()
+		if _silence > SILENCE_SECONDS:
+			_drop()  # e.g. the laptop lost its Wi-Fi: TCP alone would wait for ever
+			_retry_in = 0.0
 		if _online:
 			_flush(delta)
 	elif state != StreamPeerTCP.STATUS_CONNECTING:

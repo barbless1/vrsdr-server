@@ -26,7 +26,7 @@ struct RadioConfig {
 
 class Radio {
 public:
-    static constexpr double MIN_HZ = 10e3, MAX_HZ = 2e9; // RSP1 coverage
+    static constexpr double MIN_HZ = 10e3, MAX_HZ = 2e9; // station; RSP1 coverage
 
     // sampleRate is what SDR++ Server announced. Throws std::invalid_argument.
     Radio(SdrppClient& sdr, const RadioConfig& config, double sampleRate);
@@ -75,7 +75,8 @@ private:
     void askForControls();
     bool waiting(); // for SDR++ Server to report the controls
     void expectControls();
-    double defaultOffset() const;
+    static void checkStation(double hz); // throws std::invalid_argument
+    double defaultOffset(double bandwidth, Mode mode) const;
     bool fits(double offset, double bandwidth, Mode mode) const;
     void keepInSpectrum(double bandwidth, Mode mode);
     void rebuild(Mode mode, double bandwidth);

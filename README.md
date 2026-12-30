@@ -1,51 +1,77 @@
 # vrsdr-server
 
-The receiving half of **VRsdr**, a Meta Quest 2 app for shortwave listening. It runs on
-the computer the SDR is plugged into, next to SDR++ Server, and does the signal
-processing so that the headset does not have to.
+The receiving half of **VRsdr**, a VR radio shack for the Meta Quest 2. It runs on the
+computer the radio (SDR) is plugged into, does all the signal processing, and sends the
+headset only sound and a picture of the spectrum.
 
-A file-by-file map of the code is in [INDEX.md](INDEX.md).
+```
+SDR -> SDR++ Server -> (port 5259) -> vrsdr-server -> (Wi-Fi, port 5260) -> Godot app
+                                                   -> WAV file
+```
 
-## Status: 0.3.0
+- **[Quick start](#quick-start)**: hear a station in a few minutes
+- [Install](#install) · [Run](#run) · [Use it from Godot](#use-it-from-godot)
+- [Troubleshooting](#troubleshooting): no sound, no connection
+- [INDEX.md](INDEX.md): map of the code, for changing it
+
+## Quick start
+
+You need SDR++ and vrsdr-server [installed](#install), and your radio
+[chosen once](#choose-the-radio-once) in SDR++. Close the desktop SDR++, then:
+
+```bash
+sdrpp --server --addr 127.0.0.1                                  # terminal 1
+./build/vrsdr-server --freq 98000000 --mode fm --listen 5260     # terminal 2
+python3 tools/listen.py | aplay -f S16_LE -r 48000 -c 1          # terminal 3
+```
+
+Replace 98000000 with an FM station near you, in **Hz** (98.0 MHz is 98000000). You should
+hear it. If you do, stop terminal 3 with Ctrl+C and run the Godot app instead.
+
+Three things that are easy to get wrong:
+
+- **The mode is AM unless you say otherwise.** An FM station needs `--mode fm`.
+- **The port must match.** The Godot client uses 5260 unless you change it.
+- **One app at a time.** The newest connection wins, so `listen.py` takes the sound away
+  from Godot and the other way round. SDR++ Server also accepts a single client.
+
+## What works
 
 | Feature | State |
 |---|---|
-| Connect to SDR++ Server and tune | Works |
-| Demodulate AM, USB and LSB | Works |
+| AM, USB, LSB, and broadcast FM in mono | Works |
+| Tuning, bandwidth, squelch and signal level | Works |
+| Gain, AGC and sample rate from the app | Works with a simulated radio |
 | Record to a 48 kHz mono WAV file | Works |
-| Stream audio and spectrum to the app | Works |
-| Change frequency, mode and bandwidth from the app | Works |
-| Gain, AGC and sample rate from the app | Works |
-| Squelch and signal level | Works |
-| Godot scripts for the app and its control panel | Works |
+| Godot scripts: receiver client, and control panel for XR Tools | Works |
 | Spectrum zoom | Not started |
-| Choose the radio from the app | Not started (choose it once, see below) |
+| Choose the radio from the app | Not started |
 
-Tested on Ubuntu 24.04 against a real SDR++ Server with a simulated radio, with the
-client running in Godot 4.8 without a window. Also checked by hand: SDR++'s SDRplay
-module against a stand-in for the SDRplay library, and the control panel script with
-XR Tools 4.5.2 knobs and buttons. **Not yet tested on Fedora, with a physical SDR, on a
-Quest or over real Wi-Fi.**
+The automated tests use a real SDR++ Server with a simulated radio, and Godot 4.8 without a
+window. The owner has also heard the radio and turned the tuning knob in VR, streamed from
+an Arch Linux PC.
 
-## How it fits together
+**Not verified yet:** gain controls on a physical radio, the server on Fedora, and anything
+running on the Quest itself.
 
-```
-SDR -> SDR++ Server -> (localhost:5259) -> vrsdr-server -> (Wi-Fi:5260) -> Godot app
-                                                        -> WAV file
-```
+## Install
 
-SDR++ Server drives the radio and sends raw IQ. vrsdr-server tunes it, then filters and
-demodulates the signal with SDR++'s DSP code, and passes the app's gain changes on. The raw IQ never leaves the machine: the
-app receives only audio and spectrum rows, about 1.1 Mbit/s with the default settings.
+### 1. SDR++
 
-## 1. Install SDR++ Server
+SDR++ provides the server that drives the radio. Use any recent build that includes the
+module for your radio; `sdrpp-git` 1.0.4.r909 (`bad387c0`) on Arch passes the tests.
 
-These commands are for Fedora with an SDRplay RSP1. SDRplay's licence allows its API
-only with genuine SDRplay hardware, and SDRplay tests the API on Ubuntu LTS only.
+<details>
+<summary><b>Fedora</b>: build SDR++ for the SDRplay RSP1 and the HackRF One</summary>
+
+Only have a HackRF? Skip the SDRplay API and set `OPT_BUILD_SDRPLAY_SOURCE` to `OFF`.
+
+SDRplay's licence allows its API only with genuine SDRplay hardware, and SDRplay tests the
+API on Ubuntu LTS only.
 
 ```bash
 sudo dnf install git cmake gcc-c++ make pkgconf-pkg-config fftw-devel volk-devel \
-    libzstd-devel glfw-devel mesa-libGL-devel
+    libzstd-devel glfw-devel mesa-libGL-devel hackrf-devel
 echo /usr/local/lib | sudo tee /etc/ld.so.conf.d/local.conf
 
 # SDRplay API 3.15: download the Linux installer from https://www.sdrplay.com/api/
@@ -60,9 +86,9 @@ git checkout cd06c7d19214b6c5250d9d46c21d5294f8d89fa0
 mkdir build && cd build
 export LIBRARY_PATH=/usr/local/lib
 cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
-    -DOPT_BUILD_SDRPLAY_SOURCE=ON \
+    -DOPT_BUILD_SDRPLAY_SOURCE=ON -DOPT_BUILD_HACKRF_SOURCE=ON \
     -DOPT_BUILD_AIRSPY_SOURCE=OFF -DOPT_BUILD_AIRSPYHF_SOURCE=OFF \
-    -DOPT_BUILD_HACKRF_SOURCE=OFF -DOPT_BUILD_PLUTOSDR_SOURCE=OFF \
+    -DOPT_BUILD_PLUTOSDR_SOURCE=OFF \
     -DOPT_BUILD_RTL_SDR_SOURCE=OFF -DOPT_BUILD_AUDIO_SOURCE=OFF \
     -DOPT_BUILD_AUDIO_SINK=OFF
 make -j$(nproc)
@@ -70,89 +96,108 @@ sudo make install
 sudo ldconfig
 ```
 
-### Choose the radio once
+</details>
 
-vrsdr-server does not pick the radio yet. SDR++ Server remembers the choice (and the
-gains), so make it once:
+### 2. vrsdr-server
 
-1. On the laptop, run `sdrpp --server`.
-2. In a desktop SDR++ on another computer, choose the **SDR++ Server** source, enter the
-   laptop's address and port 5259, and connect.
-3. Pick **SDRplay** in the remote source list, press play and check that you receive a
-   station.
-4. Stop, disconnect, and close SDR++ Server with Ctrl+C.
-
-## 2. Build vrsdr-server
+The build needs CMake 3.20+, a C++17 compiler, git, pkg-config, VOLK and FFTW (single
+precision).
 
 ```bash
+# Arch; on Fedora, the packages of step 1 cover it
+sudo pacman -S --needed base-devel cmake git libvolk fftw zstd glfw
+
 cd vrsdr-server
 cmake -S . -B build
 cmake --build build -j
 ```
 
-The first configure downloads SDR++ at the pinned commit; only its headers are used. To
-reuse the clone from step 1 instead, add `-DSDRPP_DIR=/path/to/SDRPlusPlus`.
+The first configure downloads SDR++ at a pinned commit; only its headers are used. To use
+an existing copy, add `-DSDRPP_DIR=/path/to/SDRPlusPlus`.
 
-Requirements: CMake 3.20+, a C++17 compiler, git, pkg-config, VOLK and FFTW (single
-precision). The packages from step 1 cover all of them.
+### Choose the radio once
 
-## 3. Run
+SDR++ Server uses the radio last chosen in SDR++, with its gains and sample rate.
+
+- **Radio on a computer with a screen:** open the normal SDR++ there, choose your radio
+  under **Source**, press play, check that you receive a station, and close SDR++.
+- **Radio on another computer:** run `sdrpp --server` there. In SDR++ on your own computer,
+  choose the **SDR++ Server** source, enter the other computer's address and port 5259,
+  and connect. Pick the radio in the remote source list, press play and check that you
+  receive a station. Then stop, disconnect, and close SDR++ Server with Ctrl+C.
+
+To change radio later, stop both servers and choose again. The project is used with two:
+
+| Radio | Mainly for | Example |
+|---|---|---|
+| SDRplay RSP1 | Shortwave | `--freq 9700000` (AM) |
+| HackRF One | Everything else | `--freq 98000000 --mode fm` |
+
+## Run
+
+Start SDR++ Server first, then vrsdr-server:
 
 ```bash
-sdrpp --server --addr 127.0.0.1                        # terminal 1: local access only
-
-./build/vrsdr-server --freq 9700000 --listen 5260      # terminal 2: stream to the app
+sdrpp --server --addr 127.0.0.1      # only this computer can connect
+./build/vrsdr-server --freq HZ [options]
 ```
 
-Replace 9700000 with the frequency, in Hz, of a station you can receive. To record a file
-instead, use `--seconds 30 --out station.wav` in place of `--listen 5260`.
+| To do this | Options |
+|---|---|
+| Stream an FM station to the app | `--freq 98000000 --mode fm --listen 5260` |
+| Stream a shortwave station to the app | `--freq 9700000 --listen 5260` |
+| Record 30 seconds | `--freq 9700000 --seconds 30 --out station.wav` |
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--freq HZ` | Station at start (the carrier for USB and LSB); the app can change it | required |
-| `--mode am\|usb\|lsb` | Demodulation | `am` |
-| `--bandwidth HZ` | Channel width: AM 1000–15000, USB/LSB 500–12000 | 10000 / 2800 |
-| `--offset HZ` | How far below the station the radio is tuned | 100000, or a quarter of the sample rate if smaller |
+| `--freq HZ` | Station at start, 10 kHz to 2 GHz (the carrier for USB and LSB); the app can change it | required |
+| `--mode am\|usb\|lsb\|fm` | Demodulation | `am` |
+| `--bandwidth HZ` | Channel width: AM 1000–15000, USB/LSB 500–12000, FM 50000–250000 | 10000 / 2800 / 150000 |
 | `--listen PORT` | Stream to the app on this TCP port | off |
 | `--bind ADDR` | Address to listen on for the app | `0.0.0.0` (every interface) |
+| `--out FILE` | WAV file to write; the server stops when it is full, after about 12 hours | `vrsdr.wav`; with `--listen`, none |
+| `--seconds S` | Stop after this much audio | until Ctrl+C |
 | `--fft-size N` | Spectrum bins, a power of two from 256 to 8192 | `2048` |
 | `--fps R` | Spectrum rows per second, 1 to 60 | `20` |
-| `--seconds S` | Stop after this much audio | until Ctrl+C |
-| `--out FILE` | WAV file to write (holds about 12 hours) | `vrsdr.wav`; with `--listen`, none |
+| `--offset HZ` | How far below the station the radio is tuned | 100000, less at low sample rates and below 110 kHz |
 | `--host HOST` | SDR++ Server address | `127.0.0.1` |
-| `--port PORT` | SDR++ Server port | `5259` |
+| `--port PORT` | SDR++ Server port (not the app's: that is `--listen`) | `5259` |
 
-One app is served at a time, and the newest connection wins, so a headset that went to
-sleep cannot block its own return.
+FM uses the 50 µs de-emphasis of Europe; the Americas use 75 µs, so stations there sound a
+little bright. FM needs a sample rate of at least 250 kS/s: below that it is refused, and a
+receiver already in FM goes back to AM.
 
 ### Check the stream without the app
 
-On another computer with `aplay` (package `alsa-utils`):
+`tools/listen.py` plays the sound through `aplay` (package `alsa-utils`), prints the
+strongest signal once a second, lists the radio's controls, and can change settings:
 
 ```bash
-python3 tools/listen.py --host LAPTOP_ADDRESS | aplay -f S16_LE -r 48000 -c 1
+python3 tools/listen.py --host SERVER_ADDRESS --send mode=fm --send frequency=98000000 \
+    | aplay -f S16_LE -r 48000 -c 1
 ```
 
-You should hear the station and see the strongest signal printed once a second. The
-radio's controls are listed when it connects, and `--send` changes settings:
+`--send` accepts `frequency`, `mode`, `bandwidth`, `squelch` (a level in dB, or `off`),
+`spectrum` (`on` or `off`), and the [radio controls](#radio-controls), such as `rf_gain`.
 
-```bash
-python3 tools/listen.py --host LAPTOP_ADDRESS \
-    --send frequency=9700000 --send squelch=-60 --send rf_gain=1 | aplay -f S16_LE -r 48000 -c 1
-```
-
-The names are `frequency`, `mode`, `bandwidth`, `squelch` (a level or `off`), `spectrum`
-(`on` or `off`), or a radio control such as `rf_gain`, `if_gain`, `agc` or `sample_rate`.
-
-## 4. Use it from Godot
+## Use it from Godot
 
 1. Copy `godot/vrsdr_client.gd` into the Godot project.
-2. Add a `Node`, attach the script, and set `host` to the laptop's address.
-3. Add an `AudioStreamPlayer3D` and assign it to `speaker`.
-4. In the Android export preset, enable the **Internet** permission.
+2. Add a `Node` and attach the script.
+3. Add an `AudioStreamPlayer3D` where the sound should come from.
+4. Click the node of step 2 and set, in the Inspector:
 
-The script and the server must speak the same protocol: after updating vrsdr-server,
-copy the scripts into the Godot project again.
+| Property | Set it to |
+|---|---|
+| `Host` | `127.0.0.1` when Godot runs on the server's computer; for the Quest, the address of that computer (`ip addr` shows it) |
+| `Port` | The number given to `--listen` |
+| `Speaker` | The `AudioStreamPlayer3D` |
+| `Open On Ready` | On, or nothing connects until a script calls `open()` |
+
+For the Quest, also enable the **Internet** permission in the Android export preset.
+
+After updating vrsdr-server, copy the scripts again: both sides must speak the same
+protocol.
 
 With the client node named `VRsdrClient`, a script on its parent can use it like this:
 
@@ -178,15 +223,10 @@ func _on_spectrum_row(row: PackedByteArray) -> void:
 | `spectrum_received(row)` | About 20 times a second |
 | `audio_received(pcm)` | 16-bit mono at 48 kHz, for example to record a tape |
 
-The client plays the audio itself and keeps at most about 0.3 s waiting: after a network
-stall it skips ahead.
-
-### Change settings
-
 | Call | Effect |
 |---|---|
 | `set_frequency(hz)`, `tune_by(delta_hz)` | Tune |
-| `set_mode("am" \| "usb" \| "lsb")` | Demodulation |
+| `set_mode("am" \| "usb" \| "lsb" \| "fm")` | Demodulation |
 | `set_bandwidth(hz)` | Channel width, 0 for the default |
 | `set_squelch(db)`, `set_squelch(null)` | Squelch threshold, or off |
 | `set_spectrum_enabled(false)` | Stop the spectrum while the big screen is off |
@@ -194,32 +234,63 @@ stall it skips ahead.
 | `set_control_position(name, 0..1)` | The same from a knob position |
 | `get_control(name)`, `get_control_position(name)` | Read a control back |
 
-Calls can be made every frame: the client sends the latest values 20 times a second. To
-change the speaker volume, use the player's `volume_db`; the server is not involved.
+Calls can be made every frame: the client sends the latest values 20 times a second. It
+keeps at most about 0.3 s of sound waiting, and reconnects after 6 s without any data. For
+the volume, use the player's `volume_db`; the server is not involved.
 
-### Radio controls on the RSP1
+### Radio controls
 
-| Name | What it is | Note |
+These names work whatever the radio, when it has the control:
+
+| Name | SDRplay RSP1 | HackRF One |
 |---|---|---|
-| `rf_gain` | LNA gain | 4 positions |
-| `if_gain` | IF gain | Shown as gain reduction, 59 to 20 dB |
-| `agc` | IF AGC | Locks the IF gain; the LNA gain stays free |
-| `sample_rate`, `radio_bandwidth`, `if_mode`, `device` | As in SDR++ | The radio stops for a moment |
+| `rf_gain` | LNA gain, 4 positions | LNA gain, 0 to 40 dB in steps of 8 |
+| `if_gain` | IF gain, shown as gain reduction, 59 to 20 dB | VGA gain, 0 to 62 dB in steps of 2 |
+| `agc` | IF AGC; it locks the IF gain, not the LNA gain | none |
+| `sample_rate`, `device` | Yes; the radio stops for a moment | Yes; the radio stops for a moment |
+| `radio_bandwidth` | Yes | Yes |
+| `if_mode` | Yes; the radio stops for a moment | none |
 
-A knob turned to the right always means more gain.
+RTL-SDR radios have `rf_gain`, `agc` and `sample_rate`. Any other control of the radio can
+be reached with its `id`, listed in `status.controls`. A knob turned to the right always
+means more gain.
 
 ### Control panel with Godot XR Tools
 
-`godot/control_panel.gd` connects knobs and buttons to the client:
+`godot/control_panel.gd` connects XR Tools knobs and buttons to the client.
 
-1. Copy it into the project next to `vrsdr_client.gd`, with the XR Tools plugin enabled.
-2. Make each knob from XR Tools' `interactable_hinge.tscn` and each button from
-   `interactable_area_button.tscn`. The knobs' limits set how far they turn.
-3. Put the script on the panel's root node and assign `radio`, the knobs and the buttons
-   in the inspector. Leave out what you don't have.
+1. Copy it next to `vrsdr_client.gd`, with the XR Tools plugin enabled.
+2. Put it on the panel's root node and assign `Radio` in the Inspector (required).
+3. Assign the knobs and buttons you have; leave the others empty.
 
-The tuning knob turns without end (100 Hz per degree). The squelch knob is off at its
-left end. Knobs move back to the real value after a refused change, but never while held.
+| Property | Node | What it does |
+|---|---|---|
+| `Tuning Knob` | hinge | Turns without end: 100 Hz per degree, 10 kHz in FM (both adjustable) |
+| `Rf Gain Knob`, `If Gain Knob` | hinge | The gains above; the hinge limits set how far the knob turns |
+| `Squelch Knob` | hinge | Off at its left end |
+| `Agc Button` | area button | AGC on or off |
+| `Mode Button` | area button | AM, USB, LSB, FM, AM... |
+
+After a refused change, a knob goes back to the real value once you let go of it.
+
+A hinge (`interactable_hinge.gd`) turns around its own X axis and always sits at its
+parent's origin, so place its parent, not the hinge. To be grabbed, a knob needs a handle:
+
+```
+KnobPivot (Node3D)              place and turn this one
+└── Knob (hinge)                assign this one to the panel
+    ├── MeshInstance3D          what you see
+    └── HandleOrigin (Node3D)   beside the axis, for example 6 cm away
+        └── InteractableHandle  XR Tools' interactable_handle.tscn
+            └── CollisionShape3D
+```
+
+An area button (`interactable_area_button.gd`) needs a mesh assigned to `Button`, a
+collision shape, and something on the player's hand to press it, such as XR Tools'
+`poke.tscn`.
+
+Avoid materials with **Refraction** (such as the crystal materials of the Terrain3D demo)
+on anything seen in VR: they can look different in each eye, and they are slow on a Quest.
 
 ## Tests
 
@@ -227,43 +298,59 @@ left end. Knobs move back to the real value after a refused change, but never wh
 ctest --test-dir build --output-on-failure
 ```
 
-- `receiver`: synthetic IQ at 2 MS/s through the DSP chain. Checks AM, USB and LSB
-  audio, rejection of the other sideband and of a neighbouring station, uneven block
-  sizes and invalid settings.
-- `stream`: spectrum rows from synthetic IQ (peak position and level), and the app
-  connection: a stalled app, a replaced app, a busy port, commands.
-- `controls`: reading SDR++'s control list, built by hand after the SDRplay menu.
-- `end_to_end`: a simulated radio (a fake `rtl_tcp` server) feeds a real SDR++ Server,
-  and vrsdr-server records and streams from it. Checks tuning, audio, spectrum, every
-  command from the app, reconnection, Ctrl+C and the error messages. It needs `sdrpp` installed and
-  Python 3, uses a temporary SDR++ configuration and needs no hardware. If `godot` is on
-  the PATH when you configure, it also runs the client script in Godot.
+| Test | What it checks |
+|---|---|
+| `receiver` | Audio of every mode from synthetic IQ, neighbouring stations, squelch, live changes |
+| `stream` | Spectrum rows; the app connection: stalled, replaced, busy port |
+| `controls` | Reading the control lists of the SDRplay and the HackRF |
+| `end_to_end` | The whole chain with a simulated radio: every command, reconnection, errors |
+
+`end_to_end` needs `sdrpp` and Python 3 when CMake configures, no hardware, and does not
+touch your SDR++ settings. Its Godot steps only run if `godot` or `godot4` is on the PATH
+when CMake configures; otherwise run it by hand:
+
+```bash
+python3 tests/e2e_test.py build/vrsdr-server --godot /path/to/Godot_v4.8
+```
+
+`control_panel.gd` has no test here, because it needs XR Tools.
 
 ## Troubleshooting
 
-| Symptom | What to do |
+**No sound in Godot?** Work down this list:
+
+1. Does the server's terminal say `App connected from ...`? If not, compare `--listen` with
+   `Port`, check `Host`, and check that `Open On Ready` is on.
+2. Is the mode right? The server's default is AM; FM stations need `--mode fm`.
+3. Does `tools/listen.py` play the station? Then the problem is in the scene: is `Speaker`
+   assigned, and are you near it? If not, check the station and gains in the desktop SDR++.
+
+| Message or symptom | What to do |
 |---|---|
 | `Cannot connect to SDR++ Server` | Start `sdrpp --server`; check `--host` and `--port` |
-| `already has a client` | Disconnect the desktop SDR++ first |
+| `already has a client` | Disconnect the desktop SDR++, or stop the other vrsdr-server |
+| `No data from SDR++ Server (timed out)` | Is the radio plugged in (and, for SDRplay, the `sdrplay` service active)? Redo "Choose the radio once" |
 | `Cannot listen on ...` | Another vrsdr-server is using that port |
+| `--freq is in Hz` | 93 MHz is written 93000000 |
 | `needs vrsdr-server protocol 2` in Godot | Update the server and copy the Godot scripts again |
 | `is set by the AGC` | Turn the AGC off before changing that gain |
-| The app never connects | Use the laptop's network address, not `127.0.0.1`; `sudo firewall-cmd --add-port=5260/tcp`; check the Internet permission |
-| `No data from SDR++ Server (timed out)` | Check the radio is plugged in and `sdrplay` is active, then redo "Choose the radio once" |
+| `sample rate is too low for fm` | Choose at least 250 kS/s |
+| The Quest never connects | Use the computer's address, not `127.0.0.1`; on Fedora, `sudo firewall-cmd --add-port=5260/tcp`; check the Internet permission |
+| The desktop SDR++ cannot reach the laptop | Start the server without `--addr 127.0.0.1`; `sudo firewall-cmd --add-port=5259/tcp`; some shared Wi-Fi also blocks this |
 | SDRplay is missing from the source list | `systemctl status sdrplay` |
 | SDR++ Server crashes at startup | It does this when no source module loads; check the install |
-| `libsdrpp_core.so: cannot open shared object file` | Add the `ld.so.conf.d` line above, then `sudo ldconfig` |
-| The desktop SDR++ cannot reach the laptop | `sudo firewall-cmd --add-port=5259/tcp`; some shared Wi-Fi also blocks this |
+| `libsdrpp_core.so: cannot open shared object file` | Add the `ld.so.conf.d` line of the Fedora install, then `sudo ldconfig` |
 
-Neither SDR++ Server nor vrsdr-server has a password: whoever reaches port 5260 can
-listen and change settings. Only use them on a network you trust.
+## Security
+
+Neither SDR++ Server nor vrsdr-server has a password: whoever reaches port 5260 can listen
+and change settings. Only use them on a network you trust.
 
 ## Roadmap
 
 1. Receive, demodulate, record (done, 0.1.0)
 2. Stream audio and spectrum, with a Godot client script (done, 0.2.0)
-3. Control from the app: frequency, mode, bandwidth, squelch, gain, spectrum on/off
-   (done, 0.3.0)
+3. Control from the app (done, 0.3.0); FM (done, not yet released)
 4. Spectrum zoom for the big screen
 5. The Quest app, built with Godot (separate project)
 

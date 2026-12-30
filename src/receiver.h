@@ -1,5 +1,5 @@
-// IQ in, 48 kHz mono audio out, with a level meter and squelch. Built from SDR++ DSP blocks, driven synchronously
-// through their process() methods (no DSP threads).
+// IQ in, 48 kHz mono audio out, with a level meter and squelch. Built from SDR++ DSP
+// blocks, driven synchronously through their process() methods (no DSP threads).
 //
 //   RxVFO (shift, resample, channel filter) -> demodulator -> resampler
 #pragma once
@@ -9,13 +9,15 @@
 #include <vector>
 #include <dsp/channel/rx_vfo.h>
 #include <dsp/demod/am.h>
+#include <dsp/demod/quadrature.h>
 #include <dsp/demod/ssb.h>
+#include <dsp/filter/deephasis.h>
 #include <dsp/multirate/polyphase_resampler.h>
 #include <dsp/taps/low_pass.h>
 
 namespace vrsdr {
 
-enum class Mode { AM, USB, LSB };
+enum class Mode { AM, USB, LSB, FM }; // FM: broadcast, mono
 
 // Same rates and bandwidths as SDR++'s radio module.
 struct ModeInfo {
@@ -71,6 +73,8 @@ private:
     dsp::channel::RxVFO vfo;
     std::unique_ptr<dsp::demod::AM<float>> am;
     std::unique_ptr<dsp::demod::SSB<float>> ssb;
+    std::unique_ptr<dsp::demod::Quadrature> fm;
+    dsp::filter::Deemphasis<float> deemphasis; // FM only
     dsp::tap<float> audioTaps{}; // must outlive resampler
     dsp::multirate::PolyphaseResampler<float> resampler;
 

@@ -33,12 +33,13 @@ constexpr int LEVELS_PER_SECOND = 10; // signal level messages to the app
 const char* USAGE =
     "Usage: vrsdr-server --freq HZ [options]\n"
     "  --freq HZ         station frequency (carrier for usb/lsb)\n"
-    "  --mode MODE       am, usb or lsb (default am)\n"
+    "  --mode MODE       am, usb, lsb or fm (broadcast, mono) (default am)\n"
     "  --host HOST       SDR++ Server address (default 127.0.0.1)\n"
     "  --port PORT       SDR++ Server port (default 5259)\n"
-    "  --bandwidth HZ    channel width (default: am 10000, usb/lsb 2800)\n"
+    "  --bandwidth HZ    channel width (default: am 10000, usb/lsb 2800,\n"
+    "                    fm 150000)\n"
     "  --offset HZ       tune the radio this far below the station\n"
-    "                    (default: 100000, or a quarter of the sample rate if smaller)\n"
+    "                    (default: 100000, less at low sample rates)\n"
     "  --seconds S       stop after S seconds of audio (default: until Ctrl+C)\n"
     "  --listen PORT     stream audio and spectrum to the app on this port (e.g. 5260)\n"
     "  --bind ADDR       address to listen on (default 0.0.0.0, every interface)\n"
@@ -118,11 +119,16 @@ Options parse(int argc, char** argv) {
             if (value == "am") { o.mode = Mode::AM; }
             else if (value == "usb") { o.mode = Mode::USB; }
             else if (value == "lsb") { o.mode = Mode::LSB; }
-            else { throw std::invalid_argument("--mode must be am, usb or lsb"); }
+            else if (value == "fm") { o.mode = Mode::FM; }
+            else { throw std::invalid_argument("--mode must be am, usb, lsb or fm"); }
         }
         else { throw std::invalid_argument("Unknown option " + name); }
     }
-    if (o.freq <= 0) { throw std::invalid_argument("--freq is required"); }
+    if (o.freq == 0) { throw std::invalid_argument("--freq is required"); }
+    if (o.freq < Radio::MIN_HZ || o.freq > Radio::MAX_HZ) {
+        throw std::invalid_argument("--freq is in Hz, from 10000 to 2000000000 "
+                                    "(93 MHz is 93000000)");
+    }
     if (o.bandwidth < 0 || o.seconds < 0) {
         throw std::invalid_argument("--bandwidth and --seconds cannot be negative");
     }

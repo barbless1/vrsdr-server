@@ -56,7 +56,7 @@ vrsdr-server/
 | `src/stream_server.*` | Non-blocking TCP server for one app | `StreamServer` |
 | `src/wav_writer.*` | 16-bit mono WAV, header completed on close | `WavWriter` |
 | `godot/vrsdr_client.gd` | Connects, reconnects, plays audio, sends changes | `VRsdrClient` |
-| `godot/control_panel.gd` | Knob and button handlers, knobs follow the radio | `_on_tuning`, `_on_status` |
+| `godot/control_panel.gd` | Knob and button handlers, knobs follow the radio | `_on_tuning`, `_on_status`, `_steady` |
 | `tools/listen.py` | Terminal client, also used by the end-to-end test | `read_message`, `parse_status`, `send_command`, `peak` |
 | `tests/e2e_test.py` | Fake `rtl_tcp` radio plus a real SDR++ Server | `FakeRadio`, `AppLink`, `check_streaming`, `check_controls` |
 
@@ -84,7 +84,11 @@ caught in `main`; a refused command is reported to the app.
 ## How changes work
 
 - **Tuning:** inside the central 90 % of the spectrum only the receiver moves. Outside it,
-  the radio is retuned to `--offset`'s default below the station.
+  the radio is retuned to `--offset`'s default below the station, or closer if the channel
+  would not fit (`Radio::defaultOffset`; FM at low sample rates) or the radio would go
+  below 10 kHz. A new mode or a wider bandwidth retunes the radio in the same way.
+- **Sample rate:** if a new rate is too low for the FM bandwidth, the default bandwidth is
+  used; if it is below 250 kS/s, the mode goes back to AM.
 - **Radio controls:** SDR++ Server describes the source's widgets (GUI-free, serialised).
   A change goes back as a "UI action". The server then reports the widgets again, and
   `Radio` holds further commands until it has (2 s at most), because one change can lock
@@ -93,6 +97,12 @@ caught in `main`; a refused command is reported to the app.
   that needs the radio stopped: `Radio` sends stop, the change, start.
 - **Squelch:** measured on the filtered channel, applied to the audio. It closes after
   0.3 s more than 2 dB below the threshold.
+- **Dead links:** the server always sends audio, zeros when squelched, so the Godot client
+  reconnects after `SILENCE_SECONDS` (6) without data. The server itself gives up on
+  SDR++ Server after 5 s.
+- **Knobs:** `control_panel.gd` leaves a held knob alone and corrects it on release. It
+  makes a held handle `top_level`: as a child of the knob it turns, it would otherwise be
+  dragged along, and the knob would creep on in a still hand.
 
 ## Stream between server and app (protocol version 2)
 
@@ -135,7 +145,8 @@ audio waiting and starts playing again after collecting `CUSHION_SECONDS` (0.1).
 
 ```
 IQ -> RxVFO (shift, resample to IF rate, channel filter)
-   -> AM<float> or SSB<float> (includes SDR++'s AGC)
+   -> AM<float> or SSB<float> (includes SDR++'s AGC), or
+      Quadrature -> Deemphasis<float> 50 us (FM, no AGC)
    -> PolyphaseResampler -> 48 kHz mono
 ```
 
@@ -144,6 +155,12 @@ IQ -> RxVFO (shift, resample to IF rate, channel filter)
 | AM | 15 kHz | 10 kHz | station |
 | USB | 24 kHz | 2.8 kHz | station + bandwidth/2 |
 | LSB | 24 kHz | 2.8 kHz | station - bandwidth/2 |
+| FM | 250 kHz | 150 kHz | station |
+
+FM is the only mode resampled downwards, so its last filter cuts at 15 kHz (4 kHz
+transition) to remove the stereo pilot and prevent aliasing. The deviation is fixed at
+75 kHz = full scale; SDR++ uses bandwidth / 2, which would change the volume with the
+bandwidth. Above about 200 kHz bandwidth the radio's DC spike falls inside the channel.
 
 ## SDR++ Server protocol subset used
 
