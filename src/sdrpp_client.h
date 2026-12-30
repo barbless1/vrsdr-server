@@ -32,6 +32,9 @@ public:
     bool read(Packet& packet, const volatile std::sig_atomic_t& stop);
 
     void start();
+    void stop();
+    void requestControls();
+    void sendControlAction(const std::vector<uint8_t>& action);
     void setFrequency(double hz);
     void setSampleType(proto::SampleType type);
     void setCompression(bool enabled);

@@ -1,0 +1,302 @@
+#include "radio.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <json.hpp> // nlohmann/json, shipped with SDR++
+
+#include "stream_protocol.h"
+
+namespace vrsdr {
+
+using nlohmann::json;
+
+namespace {
+
+constexpr double USABLE_SPAN = 0.45; // of the sample rate, each side of the centre
+constexpr auto REPLY_TIMEOUT = std::chrono::seconds(2);
+constexpr const char* MODE_NAMES[] = { "am", "usb", "lsb" };
+
+double numberFrom(const json& j, const char* what) {
+    if (!j.is_number()) { throw std::invalid_argument(std::string(what) + " needs a number"); }
+    return j.get<double>();
+}
+
+} // namespace
+
+Radio::Radio(SdrppClient& sdr, const RadioConfig& config, double sampleRate)
+    : sdr(sdr), config(config), sampleRate(sampleRate), stationHz(config.station) {
+    const double offset = config.offset ? *config.offset : defaultOffset();
+    centerHz = stationHz - offset;
+    rebuild(config.mode, config.bandwidth);
+}
+
+double Radio::defaultOffset() const {
+    // Beside the station, to keep it away from the radio's DC spike.
+    return std::min(100000.0, sampleRate / 4.0);
+}
+
+// Replaces the receiver and spectrum; used at start and when mode or rate change.
+void Radio::rebuild(Mode mode, double bandwidth) {
+    ReceiverSettings settings;
+    settings.mode = mode;
+    settings.inputSampleRate = sampleRate;
+    settings.stationOffset = stationHz - centerHz;
+    settings.bandwidth = bandwidth;
+    auto next = std::make_unique<Receiver>(settings); // throws before anything changes
+    next->setSquelch(squelch);
+    receiver = std::move(next);
+    spectrum = std::make_unique<Spectrum>(config.fftSize, sampleRate, config.fps);
+}
+
+void Radio::start() {
+    sdr.setSampleType(proto::SAMPLE_I16);
+    sdr.setCompression(false);
+    sdr.setFrequency(centerHz);
+    sdr.start();
+    askForControls();
+}
+
+void Radio::expectControls() {
+    listsExpected++;
+    askedAt = std::chrono::steady_clock::now();
+}
+
+void Radio::askForControls() {
+    sdr.requestControls();
+    expectControls();
+}
+
+bool Radio::waiting() {
+    if (listsExpected > 0 && std::chrono::steady_clock::now() - askedAt > REPLY_TIMEOUT) {
+        listsExpected = 0; // an answer was lost: carry on
+    }
+    return listsExpected > 0;
+}
+
+void Radio::queueCommand(std::string json) {
+    if (queued.size() >= MAX_QUEUED) { queued.pop_front(); }
+    queued.push_back(std::move(json));
+}
+
+std::vector<std::string> Radio::runCommands() {
+    std::vector<std::string> refusals;
+    while (!queued.empty() && !waiting()) {
+        const std::string refused = apply(queued.front());
+        queued.pop_front();
+        if (!refused.empty()) { refusals.push_back(refused); }
+    }
+    return refusals;
+}
+
+// Whether the station can be received at this offset without retuning the radio.
+bool Radio::fits(double offset, double bandwidth, Mode mode) const {
+    const double side = mode == Mode::USB ? 0.5 : mode == Mode::LSB ? -0.5 : 0.0;
+    return std::abs(offset + side * bandwidth) + bandwidth / 2.0 <= USABLE_SPAN * sampleRate;
+}
+
+// Retunes the radio if the station, received like this, would leave the spectrum.
+void Radio::keepInSpectrum(double bandwidth, Mode mode) {
+    if (fits(stationHz - centerHz, bandwidth, mode)) { return; }
+    centerHz = stationHz - defaultOffset();
+    sdr.setFrequency(centerHz);
+}
+
+// Moves the receiver inside the spectrum, or the radio when the station is outside.
+void Radio::tune(double hz) {
+    const ReceiverSettings& now = receiver->settings();
+    stationHz = hz;
+    keepInSpectrum(now.bandwidth, now.mode);
+    receiver->setStationOffset(stationHz - centerHz);
+}
+
+std::string Radio::apply(const std::string& text) {
+    const json message = json::parse(text, nullptr, false);
+    if (!message.is_object() || !message.contains("set") || !message["set"].is_string()) {
+        return "Not a command: " + text.substr(0, 80);
+    }
+    if (message.contains("seq") && message["seq"].is_number_unsigned()) {
+        acknowledged = message["seq"].get<uint64_t>();
+    }
+    changed = true; // the app is told the outcome either way
+
+    const std::string what = message["set"].get<std::string>();
+    const json value = message.contains("value") ? message["value"] : json();
+    try {
+        if (what == "frequency") {
+            const double hz = numberFrom(value, "frequency");
+            if (!(hz >= MIN_HZ && hz <= MAX_HZ)) {
+                throw std::invalid_argument("frequency must be 10 kHz to 2 GHz");
+            }
+            tune(hz);
+        }
+        else if (what == "mode") {
+            const auto name = std::find(std::begin(MODE_NAMES), std::end(MODE_NAMES), value);
+            if (name == std::end(MODE_NAMES)) {
+                throw std::invalid_argument("mode must be am, usb or lsb");
+            }
+            const Mode mode = static_cast<Mode>(name - std::begin(MODE_NAMES));
+            if (mode != receiver->settings().mode) {
+                keepInSpectrum(modeInfo(mode).defaultBandwidth, mode);
+                rebuild(mode, 0);
+            }
+        }
+        else if (what == "bandwidth") {
+            receiver->setBandwidth(numberFrom(value, "bandwidth"));
+        }
+        else if (what == "squelch") {
+            if (value.is_null()) { squelch.reset(); }
+            else {
+                const double db = numberFrom(value, "squelch");
+                if (!(db >= -150 && db <= 0)) {
+                    throw std::invalid_argument("squelch must be -150 to 0 dB, or null");
+                }
+                squelch = static_cast<float>(db);
+            }
+            receiver->setSquelch(squelch);
+        }
+        else if (what == "spectrum") {
+            if (!value.is_boolean()) { throw std::invalid_argument("spectrum needs true or false"); }
+            spectrumOn = value.get<bool>();
+        }
+        else if (what == "control") {
+            if (!message.contains("id") || !message["id"].is_string()) {
+                throw std::invalid_argument("control needs an id");
+            }
+            double number = 0, position = 0;
+            const bool hasPosition = message.contains("position");
+            if (hasPosition) { position = numberFrom(message["position"], "position"); }
+            else if (value.is_boolean()) { number = value.get<bool>() ? 1 : 0; }
+            else { number = numberFrom(value, "control"); }
+            setControl(message["id"].get<std::string>(), hasPosition ? nullptr : &number,
+                       hasPosition ? &position : nullptr);
+        }
+        else {
+            throw std::invalid_argument("Unknown command '" + what + "'");
+        }
+    }
+    catch (const std::invalid_argument& e) {
+        return e.what();
+    }
+    return "";
+}
+
+void Radio::setControl(const std::string& key, const double* value, const double* position) {
+    const auto found = std::find_if(controls.begin(), controls.end(), [&](const Control& c) {
+        return c.id == key || (!c.role.empty() && c.role == key);
+    });
+    if (found == controls.end()) {
+        throw std::invalid_argument("This radio has no control '" + key + "'");
+    }
+    Control& control = *found;
+    const double next = control.checked(position ? control.valueAt(*position) : *value);
+
+    // A gain is greyed out because the AGC drives it; anything else because the
+    // radio is running, so it is stopped for the change.
+    const bool gain = control.role == "rf_gain" || control.role == "if_gain";
+    if (!control.enabled && gain) {
+        throw std::invalid_argument(control.name + " is set by the AGC: turn the AGC off first");
+    }
+    if (next == control.value) { return; }
+    const bool restart = !control.enabled;
+    const std::vector<uint8_t> action = controlAction(control, next);
+    control.value = next; // until the new widget list arrives
+
+    if (restart) { sdr.stop(); }
+    sdr.sendControlAction(action);
+    expectControls();
+    if (restart) {
+        sdr.start();
+        askForControls(); // greyed-out states depend on the radio running
+    }
+}
+
+void Radio::sampleRateChanged(double rate) {
+    if (rate == sampleRate) { return; }
+    sampleRate = rate;
+    changed = true;
+    const ReceiverSettings now = receiver->settings();
+    keepInSpectrum(now.bandwidth, now.mode);
+    rebuild(now.mode, now.bandwidth);
+}
+
+void Radio::widgetListReceived(const uint8_t* data, size_t size) {
+    if (listsExpected > 0) { listsExpected--; }
+    try {
+        controls = parseControls(data, size);
+        changed = true;
+    }
+    catch (const std::runtime_error& e) {
+        std::fprintf(stderr, "Warning: %s from SDR++ Server\n", e.what());
+    }
+}
+
+void Radio::process(const dsp::complex_t* iq, size_t count, std::vector<float>& audio) {
+    receiver->process(iq, count, audio);
+}
+
+void Radio::appConnected() {
+    spectrumOn = true;
+    acknowledged = 0;
+    queued.clear();
+    askForControls(); // show the radio's settings as they are now
+}
+
+bool Radio::takeChanged() {
+    if (waiting()) { return false; } // report once SDR++ Server has answered
+    const bool was = changed;
+    changed = false;
+    return was;
+}
+
+std::string Radio::status() const {
+    const ReceiverSettings& s = receiver->settings();
+    const ModeInfo info = modeInfo(s.mode);
+
+    json list = json::array();
+    for (const Control& c : controls) {
+        json j = { { "id", c.id }, { "role", c.role }, { "name", c.name },
+                   { "enabled", c.enabled } };
+        if (c.type == Control::Type::TOGGLE) {
+            j["type"] = "toggle";
+            j["value"] = c.value != 0;
+        }
+        else if (c.type == Control::Type::CHOICE) {
+            j["type"] = "choice";
+            j["value"] = c.value;
+            j["options"] = c.options;
+        }
+        else {
+            j["type"] = "slider";
+            j["value"] = c.value;
+            j["min"] = c.min;
+            j["max"] = c.max;
+            j["step"] = c.step;
+        }
+        list.push_back(std::move(j));
+    }
+
+    const json out = {
+        { "protocol", stream::VERSION },
+        { "ack", acknowledged },
+        { "audio_rate", static_cast<int>(Receiver::AUDIO_RATE) },
+        { "station_hz", stationHz },
+        { "center_hz", centerHz },
+        { "span_hz", sampleRate },
+        { "mode", MODE_NAMES[static_cast<int>(s.mode)] },
+        { "bandwidth_hz", s.bandwidth },
+        { "bandwidth_min_hz", info.minBandwidth },
+        { "bandwidth_max_hz", info.maxBandwidth },
+        { "squelch_db", squelch ? json(*squelch) : json(nullptr) },
+        { "spectrum", spectrumOn },
+        { "fft_size", config.fftSize },
+        { "db_min", Spectrum::DB_MIN },
+        { "db_max", Spectrum::DB_MAX },
+        { "controls", list },
+    };
+    // Device names come from drivers and may not be valid UTF-8.
+    return out.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+} // namespace vrsdr

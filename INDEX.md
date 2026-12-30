@@ -1,6 +1,6 @@
 # Codebase index
 
-Version 0.2.0. Update this file and the README with every change.
+Version 0.3.0. Update this file and the README with every change.
 
 ```
 vrsdr-server/
@@ -11,46 +11,54 @@ vrsdr-server/
 ├── .gitignore
 ├── src/
 │   ├── main.cpp            command line and main loop
-│   ├── protocol.h          SDR++ Server wire format (input)
+│   ├── radio.h             settings, controls and the app's commands
+│   ├── radio.cpp
+│   ├── source_controls.h   the radio's controls as SDR++ describes them
+│   ├── source_controls.cpp
+│   ├── protocol.h          SDR++ Server wire format
 │   ├── sdrpp_client.h      SDR++ Server connection
 │   ├── sdrpp_client.cpp
-│   ├── receiver.h          IQ to audio
+│   ├── receiver.h          IQ to audio, level, squelch
 │   ├── receiver.cpp
 │   ├── spectrum.h          IQ to spectrum rows
 │   ├── spectrum.cpp
-│   ├── stream_protocol.h   app wire format (output)
+│   ├── stream_protocol.h   app wire format
 │   ├── stream_server.h     app connection
 │   ├── stream_server.cpp
 │   ├── wav_writer.h        WAV output
 │   └── wav_writer.cpp
 ├── godot/
-│   └── vrsdr_client.gd     receives the stream in the Godot app
+│   ├── vrsdr_client.gd     link to the server from the Godot app
+│   └── control_panel.gd    wires XR Tools knobs and buttons to the client
 ├── tools/
-│   └── listen.py           receives the stream in a terminal
+│   └── listen.py           the same link in a terminal
 └── tests/
-    ├── test_receiver.cpp   audio from synthetic signals
+    ├── test_receiver.cpp   audio, live changes and squelch
     ├── test_stream.cpp     spectrum rows and the app connection
+    ├── test_controls.cpp   reading the radio's control list
     ├── e2e_test.py         whole chain with a simulated radio
-    └── godot_client_test.gd  the client script inside headless Godot
+    ├── godot_client_test.gd   receiving in headless Godot
+    └── godot_control_test.gd  every setting from headless Godot
 ```
 
 ## Files
 
 | File | Responsibility | Main symbols |
 |---|---|---|
-| `src/main.cpp` | Options, session, Ctrl+C | `Options`, `parse`, `run`, `handleControl`, `OUTPUT_GAIN` |
+| `src/main.cpp` | Options, session loop, Ctrl+C | `Options`, `parse`, `run`, `handleControl`, `OUTPUT_GAIN` |
+| `src/radio.*` | Current settings, commands, retuning, status JSON | `Radio`, `RadioConfig` |
+| `src/source_controls.*` | Parses SDR++'s control list, builds changes, assigns roles | `Control`, `parseControls`, `controlAction`, `ROLES` |
 | `src/protocol.h` | SDR++ packet types, command ids, sample types | namespace `vrsdr::proto` |
 | `src/sdrpp_client.*` | TCP connection to SDR++, framing, commands, IQ decoding | `SdrppClient`, `Packet`, `decodeBaseband` |
-| `src/receiver.*` | Channel filter, demodulator, resampling to 48 kHz | `Receiver`, `ReceiverSettings`, `Mode`, `modeInfo` |
+| `src/receiver.*` | Channel filter, demodulator, resampling, level, squelch | `Receiver`, `ReceiverSettings`, `Mode`, `modeInfo` |
 | `src/spectrum.*` | Windowed FFT, dB, one byte per bin | `Spectrum` |
-| `src/stream_protocol.h` | Message types and status fields sent to the app | namespace `vrsdr::stream` |
+| `src/stream_protocol.h` | Message types between server and app | namespace `vrsdr::stream` |
 | `src/stream_server.*` | Non-blocking TCP server for one app | `StreamServer` |
 | `src/wav_writer.*` | 16-bit mono WAV, header completed on close | `WavWriter` |
-| `godot/vrsdr_client.gd` | Connects, reconnects, parses, plays audio | `VRsdrClient` |
-| `tools/listen.py` | Terminal client, also used by the end-to-end test | `read_message`, `parse_status`, `peak` |
-| `tests/test_receiver.cpp` | Tone and rejection checks on `Receiver` | `synthesize`, `demodulate`, `expectTone` |
-| `tests/test_stream.cpp` | Checks on `Spectrum` and `StreamServer` | `testSpectrum`, `testServer` |
-| `tests/e2e_test.py` | Fake `rtl_tcp` radio plus a real SDR++ Server | `FakeRadio`, `check_streaming`, `check_godot` |
+| `godot/vrsdr_client.gd` | Connects, reconnects, plays audio, sends changes | `VRsdrClient` |
+| `godot/control_panel.gd` | Knob and button handlers, knobs follow the radio | `_on_tuning`, `_on_status` |
+| `tools/listen.py` | Terminal client, also used by the end-to-end test | `read_message`, `parse_status`, `send_command`, `peak` |
+| `tests/e2e_test.py` | Fake `rtl_tcp` radio plus a real SDR++ Server | `FakeRadio`, `AppLink`, `check_streaming`, `check_controls` |
 
 The `vrsdr_core` library holds everything in `src/` except `main.cpp`, so tests can
 link it.
@@ -59,45 +67,65 @@ link it.
 
 1. `run` opens the app port (with `--listen`), creates an `SdrppClient` and waits for
    SDR++ Server to announce its sample rate.
-2. It sends: 16-bit samples, compression off, frequency (`--freq` minus `--offset`),
-   start.
-3. Each turn of the loop, `StreamServer::service` accepts a new app and sends what is
-   pending. A new app gets the status first.
-4. For each baseband packet: `decodeBaseband` -> `Receiver::process` -> multiply by
-   `OUTPUT_GAIN` (0.5) -> `WavWriter::write` and `StreamServer::sendAudio`. The same IQ
-   goes to `Spectrum::process` -> `StreamServer::sendSpectrum`. Both stream steps run only
-   while an app is connected.
-5. On Ctrl+C or at the length limit, `stopAndClose` sends stop and drains the socket.
+2. `Radio::start` sends: 16-bit samples, compression off, frequency, start, and asks for
+   the control list.
+3. Each turn of the loop, `StreamServer::service` accepts a new app, reads its commands
+   and sends what is pending. `Radio::runCommands` carries the commands out.
+4. For each baseband packet: `decodeBaseband` -> `Radio::process` (`Receiver`) ->
+   multiply by `OUTPUT_GAIN` (0.5) -> `WavWriter::write` and
+   `StreamServer::sendAudio`. While an app is connected, the IQ also goes to the spectrum,
+   and the level is sent 10 times a second.
+5. When anything changed, the new status is sent.
+6. On Ctrl+C or at the length limit, `stopAndClose` sends stop and drains the socket.
 
 Everything runs on one thread. Sending to the app never blocks. Errors are C++ exceptions,
-caught in `main`.
+caught in `main`; a refused command is reported to the app.
 
-## Stream to the app (protocol version 1)
+## How changes work
 
-TCP, little-endian, server to app only. A message is `u32 type`, `u32 length` (payload
-only), payload.
+- **Tuning:** inside the central 90 % of the spectrum only the receiver moves. Outside it,
+  the radio is retuned to `--offset`'s default below the station.
+- **Radio controls:** SDR++ Server describes the source's widgets (GUI-free, serialised).
+  A change goes back as a "UI action". The server then reports the widgets again, and
+  `Radio` holds further commands until it has (2 s at most), because one change can lock
+  another (the AGC locks the gain).
+- A greyed-out control is refused if it is a gain (the AGC drives it). Otherwise it is one
+  that needs the radio stopped: `Radio` sends stop, the change, start.
+- **Squelch:** measured on the filtered channel, applied to the audio. It closes after
+  0.3 s more than 2 dB below the threshold.
 
-| Type | Name | Payload |
+## Stream between server and app (protocol version 2)
+
+TCP, little-endian. A message is `u32 type`, `u32 length` (payload only), payload.
+
+| Server to app | Name | Payload |
 |---|---|---|
-| 1 | status | 56 bytes, below. First message, and again if the sample rate changes |
-| 2 | audio | int16 mono samples |
+| 1 | status | JSON, below. On connect and after any change |
+| 2 | audio | int16 mono samples at `audio_rate` |
 | 3 | spectrum | one byte per bin, lowest frequency first |
+| 4 | level | f32 channel level in dB, u32 squelch open |
+| 5 | error | JSON `{"error": "..."}` |
 
-| Offset | Status field | Type |
-|---|---|---|
-| 0 | magic, the bytes `VRSD` | u32 |
-| 4 | protocol version (1) | u32 |
-| 8 | audio rate | u32 |
-| 12 | spectrum bins | u32 |
-| 16 | station frequency, Hz | f64 |
-| 24 | spectrum centre, Hz | f64 |
-| 32 | spectrum width, Hz | f64 |
-| 40 | channel bandwidth, Hz | f32 |
-| 44 | level of byte 0, dB | f32 |
-| 48 | level of byte 255, dB | f32 |
-| 52 | mode: 0 AM, 1 USB, 2 LSB | u32 |
+Status keys: `protocol`, `ack` (number of the last command handled), `audio_rate`,
+`station_hz`, `center_hz`, `span_hz`, `mode`, `bandwidth_hz`, `bandwidth_min_hz`,
+`bandwidth_max_hz`, `squelch_db` (null: off), `spectrum`, `fft_size`, `db_min`, `db_max`,
+`controls`.
 
-Bin `i` of `N` is at `centre + (i - N/2) * width / N`. 0 dB is full scale.
+Each control: `id`, `role`, `name`, `type` (`slider`, `choice`, `toggle`), `value`,
+`enabled`; sliders add `min`, `max`, `step` (`min` is the knob's left end and may exceed
+`max`); choices add `options`.
+
+App to server, type 1, at most 4 KB of JSON:
+
+```json
+{"set": "frequency", "value": 9700000, "seq": 7}
+{"set": "control", "id": "rf_gain", "position": 0.5, "seq": 8}
+```
+
+`set` is `frequency`, `mode`, `bandwidth`, `squelch`, `spectrum` or `control`. A control
+takes `value`, or `position` (0 to 1). `seq` is echoed back as `ack`.
+
+Bin `i` of `N` is at `center_hz + (i - N/2) * span_hz / N`. 0 dB is full scale.
 
 Limits that keep delay low: the server drops whole audio or spectrum messages once 64 KiB
 is waiting (`MAX_BACKLOG`). The Godot client keeps at most `MAX_DELAY_SECONDS` (0.3) of
@@ -128,6 +156,8 @@ A command payload is `u32 id` plus arguments.
 | to server | set frequency (4) | f64 Hz |
 | to server | set sample type (6) | u8: 0 int8, 1 int16, 2 float32 |
 | to server | set compression (7) | u8 bool |
+| to server | get controls (0) | none; answered by an acknowledgement with the widget list |
+| to server | change control (1) | u8 send back, widget id, value |
 | from server | sample rate (0x80) | f64 Hz |
 | from server | disconnect (0x81) | none: another client is connected |
 
@@ -138,6 +168,9 @@ gives the float value.
 ## Upstream behaviour to know (SDR++ `cd06c7d`)
 
 - `server_protocol.h` includes a GUI header, so `protocol.h` redeclares what is needed.
+- The widget list format is in `gui/smgui.cpp`. The server applies a change even to a
+  greyed-out widget, so the check is ours.
+- SDRplay draws its gain sliders from high to low values (gain reduction).
 - The server crashes at startup when no source module registers (`server.cpp`).
 - On each new connection the server stops the radio and resets the sample type, so the
   client sends all its settings every time. It accepts one client.
@@ -149,8 +182,10 @@ gives the float value.
 
 | To change | Edit |
 |---|---|
-| Add a demodulation mode | `Mode` and `modeInfo`, `Receiver` constructor, `--mode` in `parse`, `MODES` in `listen.py`, tests |
+| Add a demodulation mode | `Mode`, `modeInfo`, `Receiver` constructor, `MODE_NAMES` in `radio.cpp`, `--mode` in `parse`, `control_panel.gd`, tests |
+| Add a setting the app can change | `Radio::apply` and `Radio::status`, a setter in `vrsdr_client.gd`, `SETTINGS` in `listen.py`, tests |
+| Name a control of another radio | `ROLES` in `source_controls.cpp` |
 | Change the stream format | `stream_protocol.h`, `stream_server.cpp`, `vrsdr_client.gd`, `listen.py`, raise `VERSION` in all three |
-| Send a new server command | `proto::Command`, a method on `SdrppClient` |
+| Send a new SDR++ command | `proto::Command`, a method on `SdrppClient` |
 | Recording level | `OUTPUT_GAIN` in `main.cpp` |
 | SDR++ version | `SDRPP_COMMIT` in `CMakeLists.txt`; rebuild SDR++ Server from the same commit |

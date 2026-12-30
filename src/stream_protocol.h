@@ -1,4 +1,4 @@
-// What vrsdr-server sends to the app (protocol version 1), little-endian.
+// Between vrsdr-server and the app (protocol version 2), little-endian.
 // Message: u32 type, u32 length (payload only), payload.
 #pragma once
 #include <cstddef>
@@ -7,28 +7,22 @@
 namespace vrsdr::stream {
 
 constexpr uint16_t DEFAULT_PORT = 5260;
-constexpr uint32_t MAGIC = 0x44535256; // the bytes "VRSD"
-constexpr uint32_t VERSION = 1;
+constexpr uint32_t VERSION = 2;
 constexpr size_t HEADER_SIZE = 8;
-constexpr size_t STATUS_SIZE = 56;
+constexpr size_t MAX_COMMAND = 4096; // largest message the app may send
 
+// Server to app.
 enum MessageType : uint32_t {
-    MSG_STATUS = 1,   // first message, and again whenever a value changes
+    MSG_STATUS = 1,   // JSON: everything that can be changed, and its value
     MSG_AUDIO = 2,    // int16 mono samples
     MSG_SPECTRUM = 3, // fft_size bytes, lowest frequency first
+    MSG_LEVEL = 4,    // f32 channel level in dB, u32 squelch open
+    MSG_ERROR = 5,    // JSON {"error": "..."}: a command was refused
 };
 
-// Sent as: magic, version, then these fields in this order.
-struct Status {
-    uint32_t audioRate = 0;
-    uint32_t fftSize = 0;
-    double stationHz = 0;
-    double centerHz = 0;  // middle of the spectrum
-    double spanHz = 0;    // width of the spectrum
-    float bandwidthHz = 0;
-    float dbMin = 0;      // level of spectrum byte 0
-    float dbMax = 0;      // level of spectrum byte 255
-    uint32_t mode = 0;    // 0 am, 1 usb, 2 lsb
+// App to server.
+enum CommandType : uint32_t {
+    MSG_COMMAND = 1, // JSON {"set": "...", "value": ..., "seq": n}
 };
 
 } // namespace vrsdr::stream

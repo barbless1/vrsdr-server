@@ -77,6 +77,7 @@ void StreamServer::dropClient() {
     if (client >= 0) { ::close(client); }
     client = -1;
     backlog.clear();
+    inbox.clear();
 }
 
 bool StreamServer::service() {
@@ -89,6 +90,7 @@ bool StreamServer::service() {
 
         // The newest connection wins: a headset that fell asleep cannot hold the slot.
         dropClient();
+        commands.clear();
         client = fd;
         isNew = true;
         const int yes = 1;
@@ -101,16 +103,42 @@ bool StreamServer::service() {
         peer = text;
     }
 
-    if (client >= 0) {
-        // The app sends nothing in version 1: read only to notice that it left.
-        uint8_t ignored[256];
-        const ssize_t n = recv(client, ignored, sizeof(ignored), MSG_DONTWAIT);
-        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            dropClient();
-        }
-    }
+    if (client >= 0) { receive(); }
     flush();
     return isNew && client >= 0;
+}
+
+void StreamServer::receive() {
+    uint8_t buffer[4096];
+    const ssize_t n = recv(client, buffer, sizeof(buffer), MSG_DONTWAIT);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        dropClient();
+        return;
+    }
+    if (n < 0) { return; }
+    inbox.insert(inbox.end(), buffer, buffer + n);
+
+    size_t at = 0;
+    while (inbox.size() - at >= stream::HEADER_SIZE) {
+        uint32_t type, length;
+        std::memcpy(&type, &inbox[at], 4);
+        std::memcpy(&length, &inbox[at + 4], 4);
+        if (type != stream::MSG_COMMAND || length > stream::MAX_COMMAND) {
+            dropClient(); // not our app
+            return;
+        }
+        if (inbox.size() - at - stream::HEADER_SIZE < length) { break; }
+        const char* text = reinterpret_cast<const char*>(inbox.data()) + at + stream::HEADER_SIZE;
+        commands.emplace_back(text, length);
+        at += stream::HEADER_SIZE + length;
+    }
+    inbox.erase(inbox.begin(), inbox.begin() + at);
+}
+
+std::vector<std::string> StreamServer::takeCommands() {
+    std::vector<std::string> taken;
+    taken.swap(commands);
+    return taken;
 }
 
 void StreamServer::flush() {
@@ -138,7 +166,7 @@ void StreamServer::queue(stream::MessageType type, const void* data, size_t size
     if (client < 0) { return; }
 
     // Whole messages are dropped, never parts, so the framing stays intact.
-    const bool mustArrive = type == stream::MSG_STATUS;
+    const bool mustArrive = type == stream::MSG_STATUS || type == stream::MSG_ERROR;
     if (!mustArrive && backlog.size() + stream::HEADER_SIZE + size > MAX_BACKLOG) { return; }
 
     append(backlog, static_cast<uint32_t>(type));
@@ -149,21 +177,20 @@ void StreamServer::queue(stream::MessageType type, const void* data, size_t size
     flush();
 }
 
-void StreamServer::sendStatus(const stream::Status& s) {
-    std::vector<uint8_t> payload;
-    payload.reserve(stream::STATUS_SIZE);
-    append(payload, stream::MAGIC);
-    append(payload, stream::VERSION);
-    append(payload, s.audioRate);
-    append(payload, s.fftSize);
-    append(payload, s.stationHz);
-    append(payload, s.centerHz);
-    append(payload, s.spanHz);
-    append(payload, s.bandwidthHz);
-    append(payload, s.dbMin);
-    append(payload, s.dbMax);
-    append(payload, s.mode);
-    queue(stream::MSG_STATUS, payload.data(), payload.size());
+void StreamServer::sendStatus(const std::string& json) {
+    queue(stream::MSG_STATUS, json.data(), json.size());
+}
+
+void StreamServer::sendError(const std::string& json) {
+    queue(stream::MSG_ERROR, json.data(), json.size());
+}
+
+void StreamServer::sendLevel(float db, bool squelchOpen) {
+    uint8_t payload[8];
+    const uint32_t open = squelchOpen ? 1 : 0;
+    std::memcpy(payload, &db, 4);
+    std::memcpy(payload + 4, &open, 4);
+    queue(stream::MSG_LEVEL, payload, sizeof(payload));
 }
 
 void StreamServer::sendAudio(const float* samples, size_t count) {

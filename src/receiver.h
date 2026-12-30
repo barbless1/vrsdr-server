@@ -1,10 +1,11 @@
-// IQ in, 48 kHz mono audio out. Built from SDR++ DSP blocks, driven synchronously
+// IQ in, 48 kHz mono audio out, with a level meter and squelch. Built from SDR++ DSP blocks, driven synchronously
 // through their process() methods (no DSP threads).
 //
 //   RxVFO (shift, resample, channel filter) -> demodulator -> resampler
 #pragma once
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <dsp/channel/rx_vfo.h>
 #include <dsp/demod/am.h>
@@ -45,8 +46,27 @@ public:
     // Demodulates count IQ samples and appends the audio to audio.
     void process(const dsp::complex_t* iq, size_t count, std::vector<float>& audio);
 
+    // Changes on a running receiver. Both throw std::invalid_argument and then
+    // leave the receiver as it was.
+    void setStationOffset(double hz);
+    void setBandwidth(double hz); // 0 selects the mode default
+
+    // Silences the audio while the channel is below thresholdDb. No value: off.
+    void setSquelch(std::optional<float> thresholdDb);
+    float levelDb() const { return level; } // channel power, 0 dB is full scale
+    bool squelchOpen() const { return open; }
+    const ReceiverSettings& settings() const { return current; }
+
 private:
     static constexpr size_t BLOCK = 65536; // largest slice handed to the DSP blocks
+    static double checkedChannelOffset(const ReceiverSettings& settings);
+    void updateSquelch(size_t count);
+
+    ReceiverSettings current; // with the bandwidth filled in
+    std::optional<float> squelch;
+    float level = -200.0f;
+    bool open = true;
+    size_t quiet = 0; // IF samples spent below the threshold
 
     dsp::channel::RxVFO vfo;
     std::unique_ptr<dsp::demod::AM<float>> am;

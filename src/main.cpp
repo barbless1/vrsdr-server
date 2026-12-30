@@ -1,5 +1,5 @@
 // vrsdr-server: tune SDR++ Server, demodulate one station, then stream it to the
-// app, record it to WAV, or both.
+// app, record it to WAV, or both. The app can change the settings.
 #include <algorithm>
 #include <cmath>
 #include <csignal>
@@ -10,10 +10,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <json.hpp>
 
-#include "receiver.h"
+#include "radio.h"
 #include "sdrpp_client.h"
-#include "spectrum.h"
 #include "stream_server.h"
 #include "wav_writer.h"
 
@@ -28,6 +28,7 @@ void onSignal(int) {
 }
 
 constexpr float OUTPUT_GAIN = 0.5f; // headroom above the demodulator's AGC level
+constexpr int LEVELS_PER_SECOND = 10; // signal level messages to the app
 
 const char* USAGE =
     "Usage: vrsdr-server --freq HZ [options]\n"
@@ -129,6 +130,11 @@ Options parse(int argc, char** argv) {
     return o;
 }
 
+std::string errorJson(const std::string& message) {
+    return nlohmann::json({ { "error", message } })
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 // Returns true when the packet announces a new IQ sample rate.
 bool handleControl(const Packet& packet, double& sampleRate) {
     if (packet.type == proto::PACKET_COMMAND) {
@@ -162,60 +168,55 @@ int run(const Options& o) {
         handleControl(packet, sampleRate);
     }
 
-    // Tune beside the station to keep it away from the radio's DC spike.
-    const double offset = o.hasOffset ? o.offset : std::min(100000.0, sampleRate / 4.0);
-    ReceiverSettings settings;
-    settings.mode = o.mode;
-    settings.inputSampleRate = sampleRate;
-    settings.stationOffset = offset;
-    settings.bandwidth = o.bandwidth;
-    auto receiver = std::make_unique<Receiver>(settings);
+    RadioConfig config;
+    config.station = o.freq;
+    config.mode = o.mode;
+    config.bandwidth = o.bandwidth;
+    if (o.hasOffset) { config.offset = o.offset; }
+    config.fftSize = o.fftSize;
+    config.fps = o.fps;
+    Radio radio(client, config, sampleRate);
 
     std::unique_ptr<WavWriter> wav;
     if (!o.out.empty()) {
         wav = std::make_unique<WavWriter>(o.out, static_cast<uint32_t>(Receiver::AUDIO_RATE));
     }
 
-    std::unique_ptr<Spectrum> spectrum;
-    stream::Status status;
-    status.audioRate = static_cast<uint32_t>(Receiver::AUDIO_RATE);
-    status.fftSize = static_cast<uint32_t>(o.fftSize);
-    status.stationHz = o.freq;
-    status.centerHz = o.freq - offset;
-    status.spanHz = sampleRate;
-    status.bandwidthHz = static_cast<float>(
-        o.bandwidth > 0 ? o.bandwidth : modeInfo(o.mode).defaultBandwidth);
-    status.dbMin = Spectrum::DB_MIN;
-    status.dbMax = Spectrum::DB_MAX;
-    status.mode = static_cast<uint32_t>(o.mode);
-    if (server) { spectrum = std::make_unique<Spectrum>(o.fftSize, sampleRate, o.fps); }
-
-    client.setSampleType(proto::SAMPLE_I16);
-    client.setCompression(false);
-    client.setFrequency(o.freq - offset);
-    client.start();
+    radio.start();
     std::printf("Receiving %.0f Hz (IQ %.0f S/s, radio at %.0f Hz). Ctrl+C stops.\n",
-                o.freq, sampleRate, o.freq - offset);
+                radio.station(), sampleRate, radio.center());
     if (wav) { std::printf("Recording to %s\n", o.out.c_str()); }
     if (server) { std::printf("Waiting for the app on port %u\n", server->port()); }
 
     // Rounded up so that a tiny --seconds never turns into "no limit".
     const uint64_t limit = static_cast<uint64_t>(std::ceil(o.seconds * Receiver::AUDIO_RATE));
+    const uint64_t levelEvery = static_cast<uint64_t>(Receiver::AUDIO_RATE / LEVELS_PER_SECOND);
     uint64_t produced = 0;
+    uint64_t nextLevel = 0;
     bool appConnected = false;
     std::vector<dsp::complex_t> iq;
     std::vector<float> audio;
 
     while (!stopRequested && (limit == 0 || produced < limit)) {
         if (server) {
-            if (server->service()) {
-                server->sendStatus(status);
+            const bool isNew = server->service();
+            if (isNew) {
+                radio.appConnected();
+                server->sendStatus(radio.status());
                 std::printf("App connected from %s\n", server->clientAddress().c_str());
             }
             else if (appConnected && !server->connected()) {
                 std::printf("App disconnected\n");
             }
             appConnected = server->connected();
+
+            for (std::string& command : server->takeCommands()) {
+                radio.queueCommand(std::move(command));
+            }
+            for (const std::string& refused : radio.runCommands()) {
+                std::fprintf(stderr, "Refused: %s\n", refused.c_str());
+                server->sendError(errorJson(refused));
+            }
         }
 
         if (!client.read(packet, stopRequested)) { break; }
@@ -223,7 +224,7 @@ int run(const Options& o) {
         if (packet.type == proto::PACKET_BASEBAND) {
             decodeBaseband(packet.payload, iq);
             audio.clear();
-            receiver->process(iq.data(), iq.size(), audio);
+            radio.process(iq.data(), iq.size(), audio);
             for (float& v : audio) { v *= OUTPUT_GAIN; }
 
             size_t count = audio.size();
@@ -232,22 +233,29 @@ int run(const Options& o) {
             if (wav) { wav->write(audio.data(), count); }
             if (server && server->connected()) {
                 server->sendAudio(audio.data(), count);
-                spectrum->process(iq.data(), iq.size(), [&](const std::vector<uint8_t>& row) {
+                radio.spectrumRows(iq.data(), iq.size(), [&](const std::vector<uint8_t>& row) {
                     server->sendSpectrum(row);
                 });
+                if (produced >= nextLevel) {
+                    server->sendLevel(radio.levelDb(), radio.squelchOpen());
+                    nextLevel = produced + levelEvery;
+                }
             }
         }
         else if (packet.type == proto::PACKET_BASEBAND_COMPRESSED) {
             throw std::runtime_error("Server sent compressed IQ although compression is off");
         }
+        else if (packet.type == proto::PACKET_COMMAND_ACK && packet.payload.size() >= 4 &&
+                 (packet.command() == proto::CMD_GET_UI ||
+                  packet.command() == proto::CMD_UI_ACTION)) {
+            radio.widgetListReceived(packet.payload.data() + 4, packet.payload.size() - 4);
+        }
         else if (handleControl(packet, sampleRate)) {
-            settings.inputSampleRate = sampleRate;
-            receiver = std::make_unique<Receiver>(settings);
-            status.spanHz = sampleRate;
-            if (server) {
-                spectrum = std::make_unique<Spectrum>(o.fftSize, sampleRate, o.fps);
-                server->sendStatus(status);
-            }
+            radio.sampleRateChanged(sampleRate);
+        }
+
+        if (server && radio.takeChanged() && server->connected()) {
+            server->sendStatus(radio.status());
         }
     }
 

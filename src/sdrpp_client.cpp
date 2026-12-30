@@ -146,6 +146,18 @@ void SdrppClient::start() {
     send(proto::CMD_START);
 }
 
+void SdrppClient::stop() {
+    send(proto::CMD_STOP);
+}
+
+void SdrppClient::requestControls() {
+    send(proto::CMD_GET_UI);
+}
+
+void SdrppClient::sendControlAction(const std::vector<uint8_t>& action) {
+    send(proto::CMD_UI_ACTION, action.data(), action.size());
+}
+
 void SdrppClient::setFrequency(double hz) {
     send(proto::CMD_SET_FREQUENCY, &hz, sizeof(hz));
 }

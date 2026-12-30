@@ -25,25 +25,29 @@ import wave
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(SOURCE, "tools"))
-from listen import (MSG_AUDIO, MSG_SPECTRUM, MSG_STATUS, parse_status,  # noqa: E402
-                    peak, read_message)
+from listen import (MSG_AUDIO, MSG_ERROR, MSG_LEVEL, MSG_SPECTRUM, MSG_STATUS,  # noqa: E402
+                    parse_status, peak, read_message, send_command)
 
 IQ_RATE = 2_048_000
 STATION = 7_200_000          # Hz
 TONE = 1000                  # Hz, AM modulation of the station
-BLOCK = IQ_RATE // 100       # 10 ms: a whole number of cycles of any multiple of 100 Hz
 AUDIO_RATE = 48_000
 FFT_SIZE = 2048
 BIN_HZ = IQ_RATE / FFT_SIZE
 
 
 class FakeRadio:
-    """Speaks just enough rtl_tcp to act as a radio receiving one AM station."""
+    """Speaks just enough rtl_tcp to act as a radio receiving one AM station.
+
+    Data goes out in 10 ms blocks, each a whole number of cycles of any multiple of
+    100 Hz, so one block can be repeated for ever."""
 
     def __init__(self):
         self.server = socket.create_server(("127.0.0.1", 0))
         self.port = self.server.getsockname()[1]
         self.center = None
+        self.rate = IQ_RATE
+        self.received = []  # (command, value), for the tests
         self.blocks = {}
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -61,23 +65,29 @@ class FakeRadio:
                 while len(pending) >= 5:
                     command, value = struct.unpack(">BI", pending[:5])
                     pending = pending[5:]
+                    self.received.append((command, value))
                     if command == 1:  # set frequency
                         self.center = value
+                    elif command == 2:  # set sample rate
+                        self.rate = value
         except OSError:
             pass
 
-    def _block(self, center):
-        if center not in self.blocks:
+    def _block(self, center, rate):
+        if (center, rate) not in self.blocks:
             offset = STATION - center
+            if abs(offset) >= rate / 2:  # out of the received spectrum: no station
+                self.blocks[center, rate] = bytes([128]) * (rate // 100 * 2)
+                return self.blocks[center, rate]
             samples = bytearray()
-            for n in range(BLOCK):
-                t = n / IQ_RATE
+            for n in range(rate // 100):
+                t = n / rate
                 envelope = 0.4 * (1 + 0.5 * math.sin(2 * math.pi * TONE * t))
                 phase = 2 * math.pi * offset * t
                 samples.append(round(128 + 127 * envelope * math.cos(phase)))
                 samples.append(round(128 + 127 * envelope * math.sin(phase)))
-            self.blocks[center] = bytes(samples)
-        return self.blocks[center]
+            self.blocks[center, rate] = bytes(samples)
+        return self.blocks[center, rate]
 
     def _stream(self, connection):
         try:
@@ -86,7 +96,7 @@ class FakeRadio:
                 time.sleep(0.01)
             due = time.monotonic()
             while True:
-                connection.sendall(self._block(self.center))
+                connection.sendall(self._block(self.center, self.rate))
                 due += 0.01
                 time.sleep(max(0.0, due - time.monotonic()))
         except OSError:
@@ -170,6 +180,212 @@ def connect(port):
     return app, parse_status(payload)
 
 
+def share(samples, frequency):
+    """Share of the samples' power that is in one frequency, their mean apart."""
+    mean = sum(samples) / len(samples)
+    re = sum((v - mean) * math.cos(2 * math.pi * frequency * i / AUDIO_RATE)
+             for i, v in enumerate(samples))
+    im = sum((v - mean) * math.sin(2 * math.pi * frequency * i / AUDIO_RATE)
+             for i, v in enumerate(samples))
+    total = sum((v - mean) ** 2 for v in samples) / len(samples)
+    return 2 * (re * re + im * im) / len(samples) ** 2 / total if total else 0.0
+
+
+def wait_for(condition, what):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+class AppLink:
+    """A test app: sends commands and keeps up with the stream meanwhile."""
+
+    def __init__(self, port):
+        self.sock, self.status = connect(port)
+        self.sequence = 0
+        self.errors = []
+
+    def read(self):
+        kind, payload = read_message(self.sock)
+        if kind == MSG_STATUS:
+            self.status = parse_status(payload)
+        elif kind == MSG_ERROR:
+            self.errors.append(json.loads(payload)["error"])
+        return kind, payload
+
+    def wait(self, done, what):
+        deadline = time.monotonic() + 10
+        while not done():
+            assert time.monotonic() < deadline, f"timed out waiting for {what}: {self.status}"
+            self.read()
+
+    def post(self, name, value=None, **extra):
+        self.sequence += 1
+        send_command(self.sock, {"set": name, "value": value, "seq": self.sequence, **extra})
+
+    def answered(self):
+        """Waits for every posted command; returns the refusals."""
+        self.wait(lambda: self.status["ack"] >= self.sequence, "an answer")
+        errors, self.errors = self.errors, []
+        return errors
+
+    def send(self, name, value=None, **extra):
+        self.post(name, value, **extra)
+        return self.answered()
+
+    def control(self, role):
+        return next(c for c in self.status["controls"] if c["role"] == role)
+
+    def listen(self, seconds=1.0, settle=0.7):
+        """Audio, spectrum rows and levels once a change has had time to arrive."""
+        audio, rows, levels = bytearray(), [], []
+        skip = int(settle * AUDIO_RATE) * 2
+        end = skip + int(seconds * AUDIO_RATE) * 2
+        while len(audio) < end:
+            kind, payload = self.read()
+            if kind == MSG_AUDIO:
+                audio += payload
+            elif len(audio) >= skip and kind == MSG_SPECTRUM:
+                rows.append(payload)
+            elif len(audio) >= skip and kind == MSG_LEVEL:
+                levels.append(struct.unpack("<fI", payload))
+        samples = struct.unpack("<%dh" % ((end - skip) // 2), audio[skip:end])
+        return [v / 32768 for v in samples], rows, levels
+
+
+def check_controls(start_server, radio):
+    print("7. change settings from the app")
+    port = free_port()
+    process = start_server(port)
+    app = AppLink(port)
+    app.wait(lambda: app.status["controls"], "the radio's controls")
+    gain = app.control("rf_gain")
+    assert (gain["type"], gain["min"], gain["max"], gain["enabled"]) == ("slider", 0, 28, True), gain
+
+    # Gain and AGC reach the radio. RTL-TCP commands: 3 = manual gain, 13 = gain step.
+    radio.received.clear()
+    assert app.send("control", id="rf_gain", position=1.0) == []
+    wait_for(lambda: (13, 28) in radio.received, "the gain at the radio")
+    assert app.send("control", True, id="agc") == []
+    wait_for(lambda: (3, 0) in radio.received, "AGC on at the radio")
+    assert not app.control("rf_gain")["enabled"], "the gain should be locked"
+    refused = app.send("control", 5, id="rf_gain")
+    assert refused and "AGC" in refused[0], refused
+    radio.received.clear()
+    assert app.send("control", False, id="agc") == []
+    wait_for(lambda: (3, 1) in radio.received and (13, 28) in radio.received, "manual gain")
+
+    # Sent back to back, the gain change must already see that the AGC locks it.
+    app.post("control", True, id="agc")
+    app.post("control", 3, id="rf_gain")
+    refused = app.answered()
+    assert len(refused) == 1 and "AGC" in refused[0], refused
+    assert app.send("control", False, id="agc") == []
+
+    # Tuning inside the spectrum leaves the radio alone; squelch mutes empty channels.
+    radio.received.clear()
+    assert app.send("frequency", STATION + 50_000) == []
+    assert app.status["center_hz"] == STATION - 100_000
+    assert app.send("squelch", -50) == []
+    samples, _, levels = app.listen()
+    assert max(map(abs, samples)) == 0, "the squelch must mute an empty channel"
+    assert levels and all(db < -50 and not is_open for db, is_open in levels), levels
+    assert app.send("frequency", STATION) == []
+    samples, _, levels = app.listen()
+    assert share(samples, TONE) > 0.95, "the station is back"
+    assert all(db > -20 and is_open for db, is_open in levels), levels
+    assert not any(command == 1 for command, _ in radio.received), "retuned needlessly"
+
+    # Outside the spectrum the radio is retuned.
+    assert app.send("frequency", 9_500_000) == []
+    wait_for(lambda: (1, 9_400_000) in radio.received, "the radio to retune")
+    assert app.status["center_hz"] == 9_400_000
+    assert app.send("frequency", STATION) == []
+    wait_for(lambda: (1, STATION - 100_000) in radio.received, "the radio to come back")
+
+    # USB, 500 Hz below the carrier: the carrier and upper sideband become 500 and 1500 Hz.
+    assert app.send("squelch", None) == []
+    assert app.send("mode", "usb") == []
+    assert app.status["mode"] == "usb" and app.status["bandwidth_hz"] == 2800
+    assert app.send("frequency", STATION - 500) == []
+    samples, _, _ = app.listen()
+    assert share(samples, 500) + share(samples, 1500) > 0.95, "USB audio"
+    assert app.send("mode", "am") == []
+    assert app.send("frequency", STATION) == []
+
+    assert app.send("bandwidth", 40_000) and app.status["bandwidth_hz"] == 10_000
+    assert app.send("bandwidth", 6000) == [] and app.status["bandwidth_hz"] == 6000
+    assert app.send("bandwidth", 0) == [] and app.status["bandwidth_hz"] == 10_000
+
+    assert app.send("spectrum", False) == []
+    assert not app.listen(settle=0.2)[1], "spectrum rows while switched off"
+    assert app.send("spectrum", True) == []
+    assert len(app.listen(settle=0.2)[1]) > 10, "spectrum rows again"
+
+    # The sample rate can only change with the radio stopped: the server does that.
+    rates = app.control("sample_rate")["options"]
+    before = app.control("sample_rate")["value"]
+    assert not app.control("sample_rate")["enabled"]
+    low = next(i for i, name in enumerate(rates) if name.startswith("1.024"))
+    radio.received.clear()
+    assert app.send("control", low, id="sample_rate") == []
+    app.wait(lambda: app.status["span_hz"] == 1_024_000, "the new sample rate")
+    wait_for(lambda: (2, 1_024_000) in radio.received, "the rate at the radio")
+    samples, rows, _ = app.listen()
+    assert share(samples, TONE) > 0.95, "audio after the restart"
+    assert abs(peak(app.status, rows[-1])[0] - STATION) <= 1.5 * 1_024_000 / FFT_SIZE
+    assert app.send("control", before, id="sample_rate") == []
+    app.wait(lambda: app.status["span_hz"] == IQ_RATE, "the old sample rate")
+
+    for command, value, extra in (("control", 1, {"id": "warp_drive"}), ("volume", 3, {}),
+                                  ("mode", "fm", {}), ("frequency", "loud", {}),
+                                  ("squelch", 20, {}), ("spectrum", 1, {})):
+        assert app.send(command, value, **extra), f"{command} {value} was accepted"
+
+    app.sock.sendall(b"GET / HTTP/1.1\r\n\r\n")  # not our protocol
+    while app.sock.recv(65536):
+        pass
+    app.sock.close()
+    stop(process)
+
+
+def check_godot_controls(godot, start_server, radio, project):
+    print("9. every setting through the Godot client")
+    port = free_port()
+    process = start_server(port)
+    radio.received.clear()
+    result = run_godot(godot, project, "godot_control_test.gd", port)
+    stop(process)
+    assert result["failed"] == [], result
+    assert (13, 28) in radio.received, radio.received
+    print(f"   {result['checks']:.0f} checks passed")
+
+
+def make_godot_project(root):
+    project = os.path.join(root, "godot")
+    os.makedirs(project)
+    with open(os.path.join(project, "project.godot"), "w") as f:
+        f.write('config_version=5\n\n[application]\n\nconfig/name="vrsdr client test"\n')
+    for name in ("godot/vrsdr_client.gd", "tests/godot_client_test.gd",
+                 "tests/godot_control_test.gd"):
+        shutil.copy(os.path.join(SOURCE, name), project)
+    return project
+
+
+def godot_result(output):
+    lines = [line for line in output.splitlines() if line.startswith("RESULT ")]
+    assert lines and "SCRIPT ERROR" not in output, output
+    return json.loads(lines[0][len("RESULT "):])
+
+
+def run_godot(godot, project, script, port):
+    done = subprocess.run(
+        [godot, "--headless", "--path", project, "--script", "res://" + script, "--", str(port)],
+        capture_output=True, text=True, timeout=90)
+    return godot_result(done.stdout + done.stderr)
+
+
 def check_streaming(start_server, root):
     print("5. stream audio and spectrum to an app")
     port = free_port()
@@ -178,10 +394,11 @@ def check_streaming(start_server, root):
     process = start_server(port, "--out", wav)
 
     app, status = connect(port)
-    assert status == {
+    expected = {
         "audio_rate": AUDIO_RATE, "fft_size": FFT_SIZE, "station_hz": STATION,
         "center_hz": STATION - 100_000, "span_hz": IQ_RATE, "bandwidth_hz": 10_000,
-        "db_min": -140, "db_max": 0, "mode": 0}, status
+        "db_min": -140, "db_max": 0, "mode": "am", "squelch_db": None, "spectrum": True}
+    assert {key: status[key] for key in expected} == expected, status
     audio, rows, received = bytearray(), [], 0
     while len(audio) < 3 * AUDIO_RATE * 2:
         kind, payload = read_message(app)
@@ -222,16 +439,9 @@ def check_streaming(start_server, root):
     assert recorded > elapsed - 2, f"the stream stalled: {recorded:.1f} s in {elapsed:.1f} s"
 
 
-def check_godot(godot, start_server, root):
-    print("7. the Godot client: server starts late, restarts, then stalls")
+def check_godot(godot, start_server, root, project):
+    print("8. the Godot client: server starts late, restarts, then stalls")
     port = free_port()
-    project = os.path.join(root, "godot")
-    os.makedirs(project)
-    with open(os.path.join(project, "project.godot"), "w") as f:
-        f.write('config_version=5\n\n[application]\n\nconfig/name="vrsdr client test"\n')
-    for name in ("godot/vrsdr_client.gd", "tests/godot_client_test.gd"):
-        shutil.copy(os.path.join(SOURCE, name), project)
-
     with open(os.path.join(root, "godot.log"), "w+") as log:
         app = subprocess.Popen(
             [godot, "--headless", "--path", project, "--script", "res://godot_client_test.gd",
@@ -255,9 +465,7 @@ def check_godot(godot, start_server, root):
         log.seek(0)
         output = log.read()
 
-    lines = [line for line in output.splitlines() if line.startswith("RESULT ")]
-    assert lines and "SCRIPT ERROR" not in output, output
-    result = json.loads(lines[0][len("RESULT "):])
+    result = godot_result(output)
     assert result["connections"] == 2, result
     assert result["audio_seconds"] >= 7, result
     assert result["purity"] > 0.95, result
@@ -349,6 +557,7 @@ def main():
 
             try:
                 check_streaming(start_server, root)
+                check_controls(start_server, radio)
 
                 listen_port = free_port()
                 result = run("--listen", str(listen_port), "--seconds", "1")
@@ -360,7 +569,9 @@ def main():
                 assert result.returncode == 1 and "Cannot listen" in result.stderr, result.stderr
 
                 if args.godot:
-                    check_godot(args.godot, start_server, root)
+                    project = make_godot_project(root)
+                    check_godot(args.godot, start_server, root, project)
+                    check_godot_controls(args.godot, start_server, radio, project)
             finally:
                 for process in started:
                     process.kill()

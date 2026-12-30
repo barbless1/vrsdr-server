@@ -12,6 +12,10 @@ namespace {
 constexpr double AGC_ATTACK = 50.0;
 constexpr double AGC_DECAY = 5.0;
 constexpr double AM_DC_BLOCK = 100.0;
+
+// The squelch closes once the level stays HYSTERESIS below the threshold for HANG.
+constexpr float SQUELCH_HYSTERESIS_DB = 2.0f;
+constexpr double SQUELCH_HANG_SECONDS = 0.3;
 } // namespace
 
 ModeInfo modeInfo(Mode mode) {
@@ -19,9 +23,9 @@ ModeInfo modeInfo(Mode mode) {
     return { 24000.0, 2800.0, 500.0, 12000.0 }; // USB and LSB
 }
 
-Receiver::Receiver(const ReceiverSettings& s) {
+double Receiver::checkedChannelOffset(const ReceiverSettings& s) {
     const ModeInfo info = modeInfo(s.mode);
-    const double bandwidth = s.bandwidth > 0 ? s.bandwidth : info.defaultBandwidth;
+    const double bandwidth = s.bandwidth;
 
     if (s.inputSampleRate < info.ifSampleRate) {
         throw std::invalid_argument("IQ sample rate is too low for this mode");
@@ -38,6 +42,14 @@ Receiver::Receiver(const ReceiverSettings& s) {
     if (std::abs(channelOffset) + bandwidth / 2.0 > s.inputSampleRate / 2.0) {
         throw std::invalid_argument("Station is outside the received spectrum");
     }
+    return channelOffset;
+}
+
+Receiver::Receiver(const ReceiverSettings& s) : current(s) {
+    const ModeInfo info = modeInfo(s.mode);
+    if (current.bandwidth <= 0) { current.bandwidth = info.defaultBandwidth; }
+    const double bandwidth = current.bandwidth;
+    const double channelOffset = checkedChannelOffset(current);
 
     vfo.init(nullptr, s.inputSampleRate, info.ifSampleRate, bandwidth, channelOffset);
 
@@ -69,6 +81,50 @@ Receiver::Receiver(const ReceiverSettings& s) {
     resampled.resize(BLOCK * 4);
 }
 
+void Receiver::setStationOffset(double hz) {
+    ReceiverSettings next = current;
+    next.stationOffset = hz;
+    vfo.setOffset(checkedChannelOffset(next)); // phase continuous: no click
+    current = next;
+}
+
+void Receiver::setBandwidth(double hz) {
+    ReceiverSettings next = current;
+    next.bandwidth = hz > 0 ? hz : modeInfo(next.mode).defaultBandwidth;
+    const double channelOffset = checkedChannelOffset(next);
+    vfo.setBandwidth(next.bandwidth);
+    vfo.setOffset(channelOffset);
+    if (am) { am->setBandwidth(next.bandwidth); }
+    else { ssb->setBandwidth(next.bandwidth); }
+    current = next;
+}
+
+void Receiver::setSquelch(std::optional<float> thresholdDb) {
+    squelch = thresholdDb;
+    quiet = 0;
+    open = !squelch || level >= *squelch;
+}
+
+// count IF samples are in channel: measure them and decide whether to pass audio.
+void Receiver::updateSquelch(size_t count) {
+    double power = 0;
+    for (size_t i = 0; i < count; i++) {
+        power += static_cast<double>(channel[i].re) * channel[i].re +
+                 static_cast<double>(channel[i].im) * channel[i].im;
+    }
+    level = static_cast<float>(10.0 * std::log10(power / count + 1e-20));
+
+    if (!squelch || level >= *squelch) {
+        open = true;
+        quiet = 0;
+    }
+    else if (open && level < *squelch - SQUELCH_HYSTERESIS_DB) {
+        quiet += count;
+        const double hang = SQUELCH_HANG_SECONDS * modeInfo(current.mode).ifSampleRate;
+        if (quiet >= hang) { open = false; }
+    }
+}
+
 Receiver::~Receiver() {
     dsp::taps::free(audioTaps);
 }
@@ -86,7 +142,10 @@ void Receiver::process(const dsp::complex_t* iq, size_t count, std::vector<float
                 ssb->process(n, channel.data(), demodulated.data());
             }
             const int out = resampler.process(n, demodulated.data(), resampled.data());
-            audio.insert(audio.end(), resampled.begin(), resampled.begin() + out);
+            // Muted after the demodulator, so its AGC is not driven up by silence.
+            updateSquelch(static_cast<size_t>(n));
+            if (open) { audio.insert(audio.end(), resampled.begin(), resampled.begin() + out); }
+            else { audio.insert(audio.end(), static_cast<size_t>(out), 0.0f); }
         }
 
         iq += block;

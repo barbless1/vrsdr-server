@@ -1,6 +1,7 @@
 class_name VRsdrClient
 extends Node
-## Receives audio and spectrum from vrsdr-server (stream protocol version 1).
+## Two-way link to vrsdr-server (protocol version 2): receives audio, spectrum,
+## signal level and the current settings, and sends changes.
 ##
 ## Add a Node with this script, set host, and assign speaker to an
 ## AudioStreamPlayer or AudioStreamPlayer3D. Android exports need the Internet
@@ -8,20 +9,26 @@ extends Node
 
 signal connected
 signal disconnected
-## Station, spectrum range and scale. Emitted on connect and on every change.
+## Every setting and radio control. Emitted on connect and after any change.
 signal status_changed(status: Dictionary)
+## Channel level in dB (0 is full scale), about 10 times a second.
+signal level_changed(level_db: float, squelch_open: bool)
+## A change was refused, for example a gain while the AGC is on.
+signal command_refused(reason: String)
 ## 16-bit mono PCM at status.audio_rate, as received (for a tape recorder).
 signal audio_received(pcm: PackedByteArray)
 ## One byte per bin, lowest frequency first: 0 is db_min, 255 is db_max.
 signal spectrum_received(row: PackedByteArray)
 
-const MAGIC := 0x44535256
-const VERSION := 1
+const VERSION := 2
 const MSG_STATUS := 1
 const MSG_AUDIO := 2
 const MSG_SPECTRUM := 3
-const STATUS_SIZE := 56
+const MSG_LEVEL := 4
+const MSG_ERROR := 5
+const MSG_COMMAND := 1
 const MAX_MESSAGE := 1 << 20
+const SEND_INTERVAL := 0.05      # knobs move every frame: send 20 times a second
 const RETRY_SECONDS := 2.0
 const BUFFER_SECONDS := 0.4      # size of Godot's audio buffer
 const CUSHION_SECONDS := 0.1     # audio collected before playback starts again
@@ -46,6 +53,10 @@ var _online := false
 var _filling := true
 var _skips := 0
 var _retry_in := 0.0
+var _pending := {}      # setting -> command waiting to be sent
+var _send_wait := 0.0
+var _sequence := 0      # number of the last command sent
+var _frequency := 0.0   # where tuning steps add up
 
 
 func _ready() -> void:
@@ -66,6 +77,105 @@ func close() -> void:
 	_drop()
 
 
+# --- Settings. Changes made while disconnected are ignored. ---
+
+## Station frequency in Hz (the carrier for USB and LSB).
+func set_frequency(hz: float) -> void:
+	_frequency = hz
+	_send("frequency", {"set": "frequency", "value": hz})
+
+
+## Moves the frequency by a step, for a tuning knob.
+func tune_by(delta_hz: float) -> void:
+	if _frequency > 0.0:
+		set_frequency(_frequency + delta_hz)
+
+
+## "am", "usb" or "lsb".
+func set_mode(mode: String) -> void:
+	_send("mode", {"set": "mode", "value": mode})
+
+
+## Channel width in Hz, 0 for the mode's default.
+func set_bandwidth(hz: float) -> void:
+	_send("bandwidth", {"set": "bandwidth", "value": hz})
+
+
+## Threshold in dB (-150 to 0), or null to switch the squelch off.
+func set_squelch(threshold_db: Variant) -> void:
+	_send("squelch", {"set": "squelch", "value": threshold_db})
+
+
+## Stops the spectrum rows while the big screen is off.
+func set_spectrum_enabled(enabled: bool) -> void:
+	_send("spectrum", {"set": "spectrum", "value": enabled})
+
+
+## A radio control by role ("rf_gain", "if_gain", "agc", "sample_rate"...) or id:
+## a number for sliders, an option index for choices, true/false for toggles.
+func set_control(key: String, value: Variant) -> void:
+	_send("control " + key, {"set": "control", "id": key, "value": value})
+
+
+## The same from a knob position, 0 (left end) to 1 (right end).
+func set_control_position(key: String, knob: float) -> void:
+	_send("control " + key, {"set": "control", "id": key, "position": clampf(knob, 0.0, 1.0)})
+
+
+## The control with this role or id as last reported, or an empty Dictionary.
+func get_control(key: String) -> Dictionary:
+	for control: Dictionary in status.get("controls", []):
+		if control.id == key or control.role == key:
+			return control
+	return {}
+
+
+## Where the knob for a control should stand, 0 to 1.
+func get_control_position(key: String) -> float:
+	var control := get_control(key)
+	if control.is_empty():
+		return 0.0
+	match control.type:
+		"toggle":
+			return 1.0 if control.value else 0.0
+		"choice":
+			return control.value / maxf(1.0, control.options.size() - 1)
+	if is_equal_approx(control.min, control.max):
+		return 0.0
+	return inverse_lerp(control.min, control.max, control.value)
+
+
+## True when the server has answered every change: safe to move knobs to match.
+func is_up_to_date() -> bool:
+	return _pending.is_empty() and int(status.get("ack", 0)) >= _sequence
+
+
+func _send(key: String, command: Dictionary) -> void:
+	if not _online:
+		return
+	_pending.erase(key)  # only the latest value, in the order last touched
+	_pending[key] = command
+
+
+func _flush(delta: float) -> void:
+	_send_wait -= delta
+	if _pending.is_empty() or _send_wait > 0.0:
+		return
+	for command: Dictionary in _pending.values():
+		_sequence += 1
+		command.seq = _sequence
+		var body := JSON.stringify(command).to_utf8_buffer()
+		var header := PackedByteArray()
+		header.resize(8)
+		header.encode_u32(0, MSG_COMMAND)
+		header.encode_u32(4, body.size())
+		if _tcp.put_data(header + body) != OK:
+			_drop()
+			return
+	_pending.clear()
+	_send_wait = SEND_INTERVAL
+
+
 func _exit_tree() -> void:
 	close()
 	if is_instance_valid(speaker) and _playback != null:
@@ -77,6 +187,8 @@ func _drop() -> void:
 	_tcp.disconnect_from_host()
 	_rx.clear()
 	_queue.clear()
+	_pending.clear()
+	_sequence = 0
 	_filling = true
 	if _online:
 		_online = false
@@ -91,6 +203,8 @@ func _process(delta: float) -> void:
 			_online = true
 			connected.emit()
 		_receive()
+		if _online:
+			_flush(delta)
 	elif state != StreamPeerTCP.STATUS_CONNECTING:
 		if _online:
 			_drop()
@@ -131,22 +245,14 @@ func _receive() -> void:
 func _handle(type: int, payload: PackedByteArray) -> void:
 	match type:
 		MSG_STATUS:
-			if payload.size() < STATUS_SIZE or payload.decode_u32(0) != MAGIC \
-					or payload.decode_u32(4) != VERSION:
-				push_error("VRsdr: %s:%d is not a compatible vrsdr-server" % [host, port])
+			var parsed: Variant = JSON.parse_string(payload.get_string_from_utf8())
+			if not parsed is Dictionary or int(parsed.get("protocol", 0)) != VERSION:
+				push_error("VRsdr: %s:%d needs vrsdr-server protocol %d" % [host, port, VERSION])
 				close()
 				return
-			status = {
-				"audio_rate": payload.decode_u32(8),
-				"fft_size": payload.decode_u32(12),
-				"station_hz": payload.decode_double(16),
-				"center_hz": payload.decode_double(24),
-				"span_hz": payload.decode_double(32),
-				"bandwidth_hz": payload.decode_float(40),
-				"db_min": payload.decode_float(44),
-				"db_max": payload.decode_float(48),
-				"mode": payload.decode_u32(52),  # 0 AM, 1 USB, 2 LSB
-			}
+			status = parsed
+			if is_up_to_date():
+				_frequency = status.station_hz
 			_setup_speaker()
 			status_changed.emit(status)
 		MSG_AUDIO:
@@ -154,10 +260,18 @@ func _handle(type: int, payload: PackedByteArray) -> void:
 			_queue_audio(payload)
 		MSG_SPECTRUM:
 			spectrum_received.emit(payload)
+		MSG_LEVEL:
+			if payload.size() >= 8:
+				level_changed.emit(payload.decode_float(0), payload.decode_u32(4) != 0)
+		MSG_ERROR:
+			var error: Variant = JSON.parse_string(payload.get_string_from_utf8())
+			if error is Dictionary:
+				push_warning("VRsdr: %s" % error.get("error", ""))
+				command_refused.emit(error.get("error", ""))
 
 
 func _setup_speaker() -> void:
-	var rate: int = status.audio_rate
+	var rate := int(status.audio_rate)
 	if speaker == null or (_playback != null and rate == _playback_rate):
 		return
 	var generator := AudioStreamGenerator.new()

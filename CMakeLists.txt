@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(vrsdr-server VERSION 0.2.0 LANGUAGES CXX)
+project(vrsdr-server VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,8 +31,10 @@ pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
 find_package(Threads REQUIRED)
 
 add_library(vrsdr_core STATIC
+    src/radio.cpp
     src/receiver.cpp
     src/sdrpp_client.cpp
+    src/source_controls.cpp
     src/spectrum.cpp
     src/stream_server.cpp
     src/wav_writer.cpp)
@@ -58,6 +60,11 @@ if(BUILD_TESTING)
     target_compile_options(test_stream PRIVATE -Wall -Wextra)
     add_test(NAME stream COMMAND test_stream)
     set_tests_properties(stream PROPERTIES TIMEOUT 120)
+
+    add_executable(test_controls tests/test_controls.cpp)
+    target_link_libraries(test_controls PRIVATE vrsdr_core)
+    target_compile_options(test_controls PRIVATE -Wall -Wextra)
+    add_test(NAME controls COMMAND test_controls)
 
     # The end-to-end test needs an installed SDR++ (for its server mode) and Python 3.
     find_program(SDRPP_EXECUTABLE sdrpp)

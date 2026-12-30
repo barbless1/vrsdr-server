@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "spectrum.h"
@@ -131,6 +132,43 @@ std::vector<uint8_t> readAll(StreamServer& server, int fd, bool& closed) {
     return data;
 }
 
+void sendBytes(int fd, const std::string& bytes) {
+    send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+    usleep(20000);
+}
+
+std::string frame(uint32_t type, const std::string& body) {
+    std::string out(8, '\0');
+    const uint32_t length = static_cast<uint32_t>(body.size());
+    std::memcpy(&out[0], &type, 4);
+    std::memcpy(&out[4], &length, 4);
+    return out + body;
+}
+
+void testCommands() {
+    std::printf("-- commands from the app\n");
+    StreamServer server("127.0.0.1", 0);
+    const int app = connectTo(server.port());
+    server.service();
+
+    // Two commands, cut at awkward places.
+    const std::string both = frame(stream::MSG_COMMAND, "{first}") +
+                             frame(stream::MSG_COMMAND, "{second}");
+    std::vector<std::string> got;
+    for (size_t at = 0; at < both.size(); at += 5) {
+        sendBytes(app, both.substr(at, 5));
+        server.service();
+        for (const std::string& c : server.takeCommands()) { got.push_back(c); }
+    }
+    check(got == std::vector<std::string>{ "{first}", "{second}" }, "commands arrive whole",
+          static_cast<double>(got.size()));
+
+    sendBytes(app, "GET / HTTP/1.1\r\n\r\n");
+    server.service();
+    check(!server.connected() && server.takeCommands().empty(), "a stranger is dropped", 0);
+    close(app);
+}
+
 struct Counts {
     int status = 0, audio = 0, spectrum = 0;
     bool intact = true;
@@ -143,7 +181,7 @@ Counts parse(const std::vector<uint8_t>& data) {
         uint32_t type, length;
         std::memcpy(&type, &data[at], 4);
         std::memcpy(&length, &data[at + 4], 4);
-        if (type == stream::MSG_STATUS && length == stream::STATUS_SIZE) { c.status++; }
+        if (type == stream::MSG_STATUS && length == 1000) { c.status++; }
         else if (type == stream::MSG_AUDIO && length == 8192) { c.audio++; }
         else if (type == stream::MSG_SPECTRUM && length == BINS) { c.spectrum++; }
         else {
@@ -165,8 +203,7 @@ void testServer() {
     const int first = connectTo(server.port());
     check(server.service() && server.connected(), "notices a new app", 1);
 
-    stream::Status status;
-    status.stationHz = 7.2e6;
+    const std::string status(1000, 's');
     server.sendStatus(status);
 
     // The app reads nothing while 16 MB of audio is produced.
@@ -189,10 +226,6 @@ void testServer() {
     check(counts.status == 1, "status arrives", counts.status);
     check(counts.audio > 0 && data.size() < 1000000, "old backlog stays small (bytes)",
           static_cast<double>(data.size()));
-    check(data.size() > 8 + 56 + 8 && data[8] == 'V' && data[9] == 'R' && data[10] == 'S' &&
-              data[11] == 'D',
-          "status starts with the magic bytes", 1);
-
     const int second = connectTo(server.port());
     check(server.service(), "a second app is accepted", 1);
     readAll(server, first, closed);
@@ -222,6 +255,7 @@ void testServer() {
 int main() {
     testSpectrum();
     testServer();
+    testCommands();
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;
 }

@@ -26,6 +26,8 @@ enum PacketType : uint32_t {
 
 enum Command : uint32_t {
     // Client to server
+    CMD_GET_UI = 0,          // answered by an ACK with the radio's widget list
+    CMD_UI_ACTION = 1,       // u8 send back, widget id, value (see source_controls)
     CMD_START = 2,
     CMD_STOP = 3,
     CMD_SET_FREQUENCY = 4,   // f64 Hz

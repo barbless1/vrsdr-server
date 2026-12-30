@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -99,6 +100,64 @@ void expectTone(const char* name, const std::vector<float>& audio, double wanted
     check(peak > 0.1f && peak < 2.0f, "peak level (main.cpp scales by 0.5)", peak);
 }
 
+// Changes made while the receiver is running: squelch, retuning, bandwidth.
+void testLiveChanges() {
+    std::printf("-- live changes\n");
+    // Station A (1 kHz tone) at +100 kHz, station B (400 Hz tone) at +200 kHz.
+    const auto iq = synthesize({ { 100e3, 0.3, 1000 }, { 200e3, 0.3, 400 } }, 1.6);
+    ReceiverSettings settings;
+    settings.inputSampleRate = IQ_RATE;
+    settings.stationOffset = 100e3;
+    Receiver receiver(settings);
+
+    auto run = [&]() {
+        std::vector<float> audio;
+        receiver.process(iq.data(), iq.size(), audio);
+        return audio;
+    };
+    auto silent = [](const std::vector<float>& audio) {
+        return std::all_of(audio.begin() + SKIP, audio.end(), [](float v) { return v == 0.0f; });
+    };
+
+    run();
+    // Channel power of a 0.3 carrier with 50 % modulation: -10.5 dB + 0.5 dB.
+    check(receiver.levelDb() > -12 && receiver.levelDb() < -6, "level of the station (dB)",
+          receiver.levelDb());
+
+    receiver.setStationOffset(200e3);
+    expectTone("retuned to the second station", run(), 400, 1000);
+
+    receiver.setStationOffset(-300e3); // nothing there
+    receiver.setSquelch(-40.0f);
+    const auto quiet = run();
+    check(silent(quiet) && !receiver.squelchOpen(), "squelch closes on an empty channel",
+          receiver.levelDb());
+
+    receiver.setStationOffset(100e3);
+    const auto loud = run();
+    check(!silent(loud) && receiver.squelchOpen(), "and opens on a station", receiver.levelDb());
+
+    receiver.setSquelch(0.0f); // above every signal
+    check(silent(run()), "a high threshold mutes the station", receiver.levelDb());
+    receiver.setSquelch(std::nullopt);
+    check(!silent(run()), "squelch off", receiver.squelchOpen());
+
+    receiver.setBandwidth(3000);
+    expectTone("narrower bandwidth", run(), 1000, 400);
+    check(receiver.settings().bandwidth == 3000, "bandwidth is remembered",
+          receiver.settings().bandwidth);
+
+    bool threw = false;
+    try {
+        receiver.setStationOffset(1.5e6);
+    }
+    catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw && receiver.settings().stationOffset == 100e3, "a bad retune changes nothing",
+          receiver.settings().stationOffset);
+}
+
 void expectRejected(const char* what, ReceiverSettings settings) {
     bool threw = false;
     try {
@@ -131,6 +190,8 @@ int main() {
     expectTone("AM with uneven input blocks", uneven, 1000, 400);
     check(std::abs(static_cast<long>(uneven.size()) - static_cast<long>(amAudio.size())) <= 2,
           "same number of samples either way", static_cast<double>(uneven.size()));
+
+    testLiveChanges();
 
     std::printf("-- invalid settings\n");
     ReceiverSettings bad;
