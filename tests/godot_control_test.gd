@@ -1,6 +1,6 @@
 # Drives every setting through godot/vrsdr_client.gd. Run by e2e_test.py:
 #   godot --headless --path DIR --script res://godot_control_test.gd -- PORT
-# Prints one "RESULT {json}" line. The station is at 7.2 MHz.
+# Prints one "RESULT {json}" line. The AM station is at 7.2 MHz, the FM one at 98 MHz.
 extends SceneTree
 
 const STATION := 7200000.0
@@ -8,6 +8,7 @@ const STATION := 7200000.0
 var client: Node
 var levels := 0
 var rows := 0
+var sound := []  # of the last audio spectrum: bins, highest frequency
 var refusals: Array[String] = []
 var checks := 0
 var failed: Array[String] = []
@@ -19,6 +20,7 @@ func _initialize() -> void:
 	client.port = int(OS.get_cmdline_user_args()[0])
 	client.level_changed.connect(func(_db, _open): levels += 1)
 	client.spectrum_received.connect(func(_row): rows += 1)
+	client.audio_spectrum_received.connect(func(row, top_hz): sound = [row.size(), top_hz])
 	client.command_refused.connect(func(reason): refusals.append(reason))
 	root.add_child(client)
 	create_timer(60.0).timeout.connect(func(): _finish("timed out"))
@@ -86,6 +88,29 @@ func _run() -> void:
 	_check(rows > rows_when_off, "spectrum again")
 	_check(client.status.bandwidth_hz == 10000.0, "default bandwidth")
 	_check(levels > 10, "level meter")
+	_check(sound == [256, 5000.0], "audio spectrum " + str(sound))
+
+	# The simulated FM station sends RDS at 250 kS/s only.
+	_check(client.rds.is_empty(), "no RDS in AM")
+	var rate: float = client.get_control("sample_rate").value
+	var changes: Array[Dictionary] = []
+	client.rds_changed.connect(func(rds): changes.append(rds))
+	client.set_mode("fm")
+	client.set_frequency(98000000.0)
+	await _settle()
+	for i in client.get_control("sample_rate").options.size():
+		if client.get_control("sample_rate").options[i].begins_with("250"):
+			client.set_control("sample_rate", i)
+	var give_up := Time.get_ticks_msec() + 15000
+	while client.rds.get("time", "") == "" and Time.get_ticks_msec() < give_up:
+		await process_frame
+	_check(client.rds.get("name") == "TEST FM" and client.rds.get("pi") == "F2A1"
+			and client.rds.get("text") == "RDS all the wayé there", "RDS " + str(client.rds))
+	client.set_mode("am")
+	await _settle()
+	_check(client.rds.is_empty() and changes.size() > 1 and changes[-1].is_empty(), "RDS gone in AM")
+	client.set_control("sample_rate", rate)
+	await _settle()
 	_check(refusals.size() == 1, "nothing else refused")
 	_finish("")
 

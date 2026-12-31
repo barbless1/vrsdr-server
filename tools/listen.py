@@ -15,8 +15,9 @@ import struct
 import sys
 import time
 
-VERSION = 2
-MSG_STATUS, MSG_AUDIO, MSG_SPECTRUM, MSG_LEVEL, MSG_ERROR = 1, 2, 3, 4, 5
+VERSION = 4
+MSG_STATUS, MSG_AUDIO, MSG_SPECTRUM, MSG_LEVEL, MSG_ERROR, MSG_RDS = 1, 2, 3, 4, 5, 6
+MSG_AUDIO_SPECTRUM = 7
 MSG_COMMAND = 1
 SETTINGS = ("frequency", "mode", "bandwidth", "squelch", "spectrum")
 
@@ -116,6 +117,11 @@ def main():
                     waiting = []
             elif kind == MSG_ERROR:
                 print("Refused:", json.loads(payload)["error"], file=sys.stderr)
+            elif kind == MSG_RDS:
+                rds = json.loads(payload)
+                if rds:
+                    print("RDS: %(name)s | %(type_name)s | %(text)s | PI %(pi)s %(time)s" % rds
+                          + (" | traffic" if rds["ta"] else ""), file=sys.stderr)
             elif kind == MSG_AUDIO and play:
                 sys.stdout.buffer.write(payload)
                 sys.stdout.buffer.flush()

@@ -32,6 +32,8 @@ find_package(Threads REQUIRED)
 
 add_library(vrsdr_core STATIC
     src/radio.cpp
+    src/audio_spectrum.cpp
+    src/rds.cpp
     src/receiver.cpp
     src/sdrpp_client.cpp
     src/source_controls.cpp
@@ -54,6 +56,12 @@ if(BUILD_TESTING)
     target_compile_options(test_receiver PRIVATE -Wall -Wextra)
     add_test(NAME receiver COMMAND test_receiver)
     set_tests_properties(receiver PROPERTIES TIMEOUT 120)
+
+    add_executable(test_rds tests/test_rds.cpp)
+    target_link_libraries(test_rds PRIVATE vrsdr_core)
+    target_compile_options(test_rds PRIVATE -Wall -Wextra)
+    add_test(NAME rds COMMAND test_rds)
+    set_tests_properties(rds PROPERTIES TIMEOUT 120)
 
     add_executable(test_stream tests/test_stream.cpp)
     target_link_libraries(test_stream PRIVATE vrsdr_core)

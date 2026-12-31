@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "audio_spectrum.h"
 #include "spectrum.h"
 #include "stream_server.h"
 
@@ -54,6 +55,31 @@ std::vector<std::vector<uint8_t>> rowsFor(double frequency, double amplitude,
 
 double toDb(uint8_t v) {
     return Spectrum::DB_MIN + v / 255.0 * (Spectrum::DB_MAX - Spectrum::DB_MIN);
+}
+
+void testAudioSpectrum() {
+    std::printf("-- audio spectrum\n");
+    for (const double top : { 15000.0, 5000.0, 2800.0 }) {
+        AudioSpectrum spectrum(48000);
+        const double tone = top * 0.4;
+        std::vector<float> audio(48000);
+        for (size_t i = 0; i < audio.size(); i++) {
+            audio[i] = static_cast<float>(0.5 * std::sin(2 * M_PI * tone * i / 48000));
+        }
+        std::vector<uint8_t> last;
+        int rows = 0;
+        for (size_t at = 0; at < audio.size(); at += 777) { // uneven blocks
+            spectrum.process(&audio[at], std::min<size_t>(777, audio.size() - at), top,
+                             [&](const std::vector<uint8_t>& row) { last = row; rows++; });
+        }
+        const auto peak = std::max_element(last.begin(), last.end());
+        const double at = (peak - last.begin() + 0.5) * top / static_cast<double>(last.size());
+        const double db = Spectrum::DB_MIN + *peak / 255.0 * (Spectrum::DB_MAX - Spectrum::DB_MIN);
+        check(rows == 20 && last.size() == AudioSpectrum::BINS, "20 rows a second", rows);
+        check(std::abs(at - tone) <= std::max(top / 256, 24.0), "tone in the right place", at);
+        check(std::abs(db + 6.0) < 1.5, "tone at -6 dB", db);
+        check(last[230] < 60, "nothing elsewhere", last[230]);
+    }
 }
 
 void testSpectrum() {
@@ -170,7 +196,7 @@ void testCommands() {
 }
 
 struct Counts {
-    int status = 0, audio = 0, spectrum = 0;
+    int status = 0, audio = 0, spectrum = 0, rds = 0;
     bool intact = true;
 };
 
@@ -182,8 +208,10 @@ Counts parse(const std::vector<uint8_t>& data) {
         std::memcpy(&type, &data[at], 4);
         std::memcpy(&length, &data[at + 4], 4);
         if (type == stream::MSG_STATUS && length == 1000) { c.status++; }
+        else if (type == stream::MSG_RDS && length == 100) { c.rds++; }
         else if (type == stream::MSG_AUDIO && length == 8192) { c.audio++; }
         else if (type == stream::MSG_SPECTRUM && length == BINS) { c.spectrum++; }
+        else if (type == stream::MSG_LEVEL && length == 8) {}
         else {
             c.intact = false;
             return c;
@@ -219,11 +247,15 @@ void testServer() {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     check(seconds < 2.0, "a stalled app never blocks the sender (seconds)", seconds);
 
+    for (int i = 0; i < 5000; i++) { server.sendLevel(0, true); } // no room is left
+    server.sendRds(std::string(100, 'r')); // sent only when it changes: must not be lost
+
     bool closed;
     const auto data = readAll(server, first, closed);
     const Counts counts = parse(data);
     check(counts.intact, "messages stay whole when data is dropped", counts.intact);
     check(counts.status == 1, "status arrives", counts.status);
+    check(counts.rds == 1, "RDS arrives although the app was behind", counts.rds);
     check(counts.audio > 0 && data.size() < 1000000, "old backlog stays small (bytes)",
           static_cast<double>(data.size()));
     const int second = connectTo(server.port());
@@ -254,6 +286,7 @@ void testServer() {
 
 int main() {
     testSpectrum();
+    testAudioSpectrum();
     testServer();
     testCommands();
     std::printf("%s\n", failures ? "FAILED" : "PASSED");

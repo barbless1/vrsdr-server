@@ -84,6 +84,7 @@ struct Role {
     const char* name; // used when the widget has no label of its own
 };
 constexpr Role ROLES[] = {
+    { "##sdrpp_server_src_sel", "source", "SDR" }, // SDR++ Server's own: which radio
     { "##sdrplay_lna_gain", "rf_gain", "LNA Gain" },
     { "##sdrplay_gain", "if_gain", "IF Gain" },
     { "IF AGC##sdrplay_agc", "agc", "IF AGC" },
@@ -93,6 +94,7 @@ constexpr Role ROLES[] = {
     { "##sdrplay_dev", "device", "Device" },
     { "##_hackrf_lna_", "rf_gain", "LNA Gain" },
     { "##_hackrf_vga_", "if_gain", "VGA Gain" },
+    { "Amp Enabled##_hackrf_amp_", "amp", "Amp" },
     { "##_hackrf_sr_sel_", "sample_rate", "Sample Rate" },
     { "##_hackrf_bw_sel_", "radio_bandwidth", "Bandwidth" },
     { "##_hackrf_dev_sel_", "device", "Device" },
@@ -103,9 +105,6 @@ constexpr Role ROLES[] = {
     { "##_rtlsdr_sr_sel_", "sample_rate", "Sample Rate" }, // RTL-SDR
     { "##_rtlsdr_dev_sel_", "device", "Device" },          // RTL-SDR
 };
-
-// SDR++'s own source selector: not a setting of the radio.
-constexpr const char* SOURCE_SELECTOR = "##sdrpp_server_src_sel";
 
 bool startsWith(const std::string& s, const char* prefix) {
     return s.rfind(prefix, 0) == 0;
@@ -223,7 +222,7 @@ std::vector<Control> parseControls(const uint8_t* data, size_t size) {
         }
         if (c.name.empty()) { c.name = c.id; }
         label.clear();
-        if (popup <= 0 && c.id != SOURCE_SELECTOR) { controls.push_back(std::move(c)); }
+        if (popup <= 0) { controls.push_back(std::move(c)); }
     }
     return controls;
 }

@@ -1,6 +1,6 @@
 class_name VRsdrClient
 extends Node
-## Two-way link to vrsdr-server (protocol version 2): receives audio, spectrum,
+## Two-way link to vrsdr-server (protocol version 4): receives audio, spectrum,
 ## signal level and the current settings, and sends changes.
 ##
 ## Add a Node with this script, set host, and assign speaker to an
@@ -17,15 +17,22 @@ signal level_changed(level_db: float, squelch_open: bool)
 signal command_refused(reason: String)
 ## 16-bit mono PCM at status.audio_rate, as received (for a tape recorder).
 signal audio_received(pcm: PackedByteArray)
+## What the FM station says about itself, empty when nothing is received: pi, name, text,
+## type, type_name, tp, ta, time.
+signal rds_changed(rds: Dictionary)
 ## One byte per bin, lowest frequency first: 0 is db_min, 255 is db_max.
 signal spectrum_received(row: PackedByteArray)
+## The same for the sound, from 0 Hz to top_hz, 20 times a second.
+signal audio_spectrum_received(row: PackedByteArray, top_hz: float)
 
-const VERSION := 2
+const VERSION := 4
 const MSG_STATUS := 1
 const MSG_AUDIO := 2
 const MSG_SPECTRUM := 3
 const MSG_LEVEL := 4
 const MSG_ERROR := 5
+const MSG_RDS := 6
+const MSG_AUDIO_SPECTRUM := 7
 const MSG_COMMAND := 1
 const MAX_MESSAGE := 1 << 20
 const SEND_INTERVAL := 0.05      # knobs move every frame: send 20 times a second
@@ -42,6 +49,8 @@ const MAX_DELAY_SECONDS := 0.3   # further behind than this, audio is skipped
 
 ## The last status received, empty before the first one.
 var status := {}
+## The last RDS information, empty when there is none.
+var rds := {}
 
 var _tcp := StreamPeerTCP.new()
 var _rx := PackedByteArray()
@@ -147,6 +156,11 @@ func get_control_position(key: String) -> float:
 	return inverse_lerp(control.min, control.max, control.value)
 
 
+## True while the server is connected.
+func is_online() -> bool:
+	return _online
+
+
 ## True when the server has answered every change: safe to move knobs to match.
 func is_up_to_date() -> bool:
 	return _pending.is_empty() and int(status.get("ack", 0)) >= _sequence
@@ -194,6 +208,9 @@ func _drop() -> void:
 	_filling = true
 	if _online:
 		_online = false
+		if not rds.is_empty():
+			rds = {}
+			rds_changed.emit(rds)
 		disconnected.emit()
 
 
@@ -267,9 +284,16 @@ func _handle(type: int, payload: PackedByteArray) -> void:
 			_queue_audio(payload)
 		MSG_SPECTRUM:
 			spectrum_received.emit(payload)
+		MSG_AUDIO_SPECTRUM:
+			if payload.size() > 4:
+				audio_spectrum_received.emit(payload.slice(4), payload.decode_float(0))
 		MSG_LEVEL:
 			if payload.size() >= 8:
 				level_changed.emit(payload.decode_float(0), payload.decode_u32(4) != 0)
+		MSG_RDS:
+			var received: Variant = JSON.parse_string(payload.get_string_from_utf8())
+			rds = received if received is Dictionary else {}
+			rds_changed.emit(rds)
 		MSG_ERROR:
 			var error: Variant = JSON.parse_string(payload.get_string_from_utf8())
 			if error is Dictionary:

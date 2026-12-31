@@ -41,17 +41,19 @@ Three things that are easy to get wrong:
 |---|---|
 | AM, USB, LSB, and broadcast FM in mono | Works |
 | Tuning, bandwidth, squelch and signal level | Works |
-| Gain, AGC and sample rate from the app | Works with a simulated radio |
+| Gain, AGC and sample rate from the app | Works; on a real radio, only the HackRF's `rf_gain` has been tried |
+| RDS of FM stations: name, text, programme type, clock | Works, tried on real stations with a HackRF |
+| Waterfall of the sound, computed by the server | Works; not yet measured on a Quest |
 | Record to a 48 kHz mono WAV file | Works |
 | Godot scripts: receiver client, and control panel for XR Tools | Works |
 | Spectrum zoom | Not started |
-| Choose the radio from the app | Not started |
+| Choose the SDR from the app | Works with simulated radios; not yet tried with an RSP1 |
 
 The automated tests use a real SDR++ Server with a simulated radio, and Godot 4.8 without a
 window. The owner has also heard the radio and turned the tuning knob in VR, streamed from
 an Arch Linux PC.
 
-**Not verified yet:** gain controls on a physical radio, the server on Fedora, and anything
+**Not verified yet:** the other radio controls on a physical radio, the server on Fedora, and anything
 running on the Quest itself.
 
 ## Install
@@ -126,7 +128,8 @@ SDR++ Server uses the radio last chosen in SDR++, with its gains and sample rate
   and connect. Pick the radio in the remote source list, press play and check that you
   receive a station. Then stop, disconnect, and close SDR++ Server with Ctrl+C.
 
-To change radio later, stop both servers and choose again. The project is used with two:
+To change radio later, use the `source` control from the app (below), or stop both servers
+and choose again. The project is used with two:
 
 | Radio | Mainly for | Example |
 |---|---|---|
@@ -167,10 +170,19 @@ FM uses the 50 µs de-emphasis of Europe; the Americas use 75 µs, so stations t
 little bright. FM needs a sample rate of at least 250 kS/s: below that it is refused, and a
 receiver already in FM goes back to AM.
 
+In FM, the server also decodes **RDS**, the data many stations send about themselves. The
+name usually takes a few seconds, the text longer, and the clock comes once a minute. It
+needs a better signal than the sound does, and a bandwidth near the default: 50000 cuts it
+off. What was received badly is left out, never guessed.
+
+The gain matters most: a HackRF with `rf_gain` at 16 lost the RDS of stations that show it
+within a second at 32. Being slightly off the station does not matter: FM has automatic
+frequency control, up to 30 kHz.
+
 ### Check the stream without the app
 
 `tools/listen.py` plays the sound through `aplay` (package `alsa-utils`), prints the
-strongest signal once a second, lists the radio's controls, and can change settings:
+strongest signal once a second and each change of the RDS, lists the radio's controls, and can change settings:
 
 ```bash
 python3 tools/listen.py --host SERVER_ADDRESS --send mode=fm --send frequency=98000000 \
@@ -220,7 +232,9 @@ func _on_spectrum_row(row: PackedByteArray) -> void:
 | `status_changed(status)` | On connect and after any change: every setting and radio control |
 | `level_changed(db, open)` | Signal level and squelch state, about 10 times a second |
 | `command_refused(reason)` | A change was not accepted |
+| `rds_changed(rds)` | The FM station's RDS changed; empty when there is none. The last one is in `rds` |
 | `spectrum_received(row)` | About 20 times a second |
+| `audio_spectrum_received(row, top_hz)` | The spectrum of the sound, 20 times a second: 256 bytes from 0 Hz to `top_hz` |
 | `audio_received(pcm)` | 16-bit mono at 48 kHz, for example to record a tape |
 
 | Call | Effect |
@@ -233,10 +247,16 @@ func _on_spectrum_row(row: PackedByteArray) -> void:
 | `set_control(name, value)` | A radio control: number, option index or `true`/`false` |
 | `set_control_position(name, 0..1)` | The same from a knob position |
 | `get_control(name)`, `get_control_position(name)` | Read a control back |
+| `is_online()` | True while the server is connected |
 
 Calls can be made every frame: the client sends the latest values 20 times a second. It
 keeps at most about 0.3 s of sound waiting, and reconnects after 6 s without any data. For
 the volume, use the player's `volume_db`; the server is not involved.
+
+`rds` holds `pi` (the station's code, such as `"F201"`), `name`, `text`, `type` (0 to 31),
+`type_name` (European names, `"Pop music"`), `tp` (this station has traffic
+announcements), `ta` (one is on air) and `time` (`"2026-12-30T23:05+01:00"`, as sent by the
+station at that minute). Texts are empty until they are complete.
 
 ### Radio controls
 
@@ -247,6 +267,8 @@ These names work whatever the radio, when it has the control:
 | `rf_gain` | LNA gain, 4 positions | LNA gain, 0 to 40 dB in steps of 8 |
 | `if_gain` | IF gain, shown as gain reduction, 59 to 20 dB | VGA gain, 0 to 62 dB in steps of 2 |
 | `agc` | IF AGC; it locks the IF gain, not the LNA gain | none |
+| `amp` | none | The RF amplifier: strong stations distort with it on |
+| `source` | `SDRplay` in its list of options | `HackRF` in its list of options |
 | `sample_rate`, `device` | Yes; the radio stops for a moment | Yes; the radio stops for a moment |
 | `radio_bandwidth` | Yes | Yes |
 | `if_mode` | Yes; the radio stops for a moment | none |
@@ -255,22 +277,44 @@ RTL-SDR radios have `rf_gain`, `agc` and `sample_rate`. Any other control of the
 be reached with its `id`, listed in `status.controls`. A knob turned to the right always
 means more gain.
 
+`source` is SDR++'s own list of radios. It holds every module SDR++ was built with, plugged
+in or not. If the chosen one delivers nothing for 5 s, the server goes back to the one before
+and says so. `sdrpp-git` on Arch has no SDRplay module: the RSP1 needs a build such as the
+Fedora one above.
+
 ### Control panel with Godot XR Tools
 
 `godot/control_panel.gd` connects XR Tools knobs and buttons to the client.
 
-1. Copy it next to `vrsdr_client.gd`, with the XR Tools plugin enabled.
+1. Copy it and `guarded_switch.gd` next to `vrsdr_client.gd`, with the XR Tools plugin
+   enabled.
 2. Put it on the panel's root node and assign `Radio` in the Inspector (required).
 3. Assign the knobs and buttons you have; leave the others empty.
 
 | Property | Node | What it does |
 |---|---|---|
-| `Tuning Knob` | hinge | Turns without end: 100 Hz per degree, 10 kHz in FM (both adjustable) |
+| `Tuning Knob` | hinge | Turns without end. Per degree: 50 Hz in AM, 20 Hz in USB and LSB, 4 kHz in FM (adjustable) |
+| `Fine Tuning Knob` | hinge | The same, 10 times slower (`Fine Ratio`) |
 | `Rf Gain Knob`, `If Gain Knob` | hinge | The gains above; the hinge limits set how far the knob turns |
 | `Squelch Knob` | hinge | Off at its left end |
-| `Agc Button` | area button | AGC on or off |
+| `Agc Button` | area button | AGC on or off; does nothing on a radio without one (HackRF) |
 | `Mode Button` | area button | AM, USB, LSB, FM, AM... |
+| `Power Switch` | `VRsdrSwitch` | Connects to the server or disconnects; the server and the radio keep running |
+| `Amp Switch` | `VRsdrSwitch` | The HackRF's amplifier; falls back to off on a radio without one |
+| `Agc Lamp` | any `Node3D` | Visible while the AGC is on |
+| `Agc Label`, `Amp Label` | `Label3D` | Dimmed when the radio has no such control |
+| `Screen` | any `Node3D` | Hidden while the power is off |
+| `Source Knob` | hinge | Clicks from one SDR to the next; the change is made when you let go |
+| `Source Names` | list | The SDRs on that knob, as SDR++ calls them: `HackRF`, `SDRplay`... |
+| `Source Labels` | list | Your names for them, in the same order |
+| `Source Step` | number | Degrees from one to the next; the hinge starts at 0, the first SDR |
+| `Source Label` | `Label3D` | The SDR in use |
+| `Click` | `AudioStreamPlayer3D` | Played at each click of that knob |
+| `Display` | `Label3D` | Shows frequency, mode, level, gains, AGC and squelch |
+| `Frequency Display`, `Mode Display`, `Level Display` | `Label3D` | Show one of these on its own; `Display` then leaves it out |
+| `Level Bar` | any `Node3D` | Signal meter: stretched along X, empty at `Bar Min Db`, full at `Bar Max Db` |
 
+Buttons do nothing while a knob is held, because the fingers of that hand brush over them.
 After a refused change, a knob goes back to the real value once you let go of it.
 
 A hinge (`interactable_hinge.gd`) turns around its own X axis and always sits at its
@@ -285,9 +329,54 @@ KnobPivot (Node3D)              place and turn this one
             └── CollisionShape3D
 ```
 
+`guarded_switch.gd` (`VRsdrSwitch`) is a toggle switch under a flip-up cover, as in an
+aircraft. Grip the cover to flip it, then push the lever with a fingertip. It needs a hinge
+with a handle for the cover, a lever that tilts around its X axis, and an area button
+around the lever; a lamp is optional.
+
+If the chosen SDR does not answer, or SDR++ has no module for it, the source knob turns back
+and the display says why. To add an SDR, add it to both lists, reduce `Source Step`, and
+write its name beside the knob.
+
+`portable_radio.gd` (`VRsdrPortable`) makes an item portable: the receiver by its handle only,
+a small item by its body. It goes on a `RigidBody3D` whose origin is the middle of the part to
+grip. `Handle Length` and `Handle Reach` say how near a hand must come, and `Panel` is only for
+a receiver. Let go, the item glides to the nearest of its `Places`.
+
+`data_cable.gd` (`VRsdrDataCable`) draws the cable of an item placed beside the receiver. Put it
+on a child node at the item's socket, with its Z axis pointing out. It plugs itself into the
+nearest node of the group `data_socket` within `Reach`, once both items rest, and comes out when
+either is picked up. It emits `plugged(socket)` and `unplugged`.
+
+`rds_screen.gd` (`VRsdrRdsScreen`) runs the RDS decoder: a power switch (push it with a
+fingertip or grip it), a brightness knob, three lamps (RDS; TP, the station has traffic
+announcements; TA, one is on air) and the screen. It shows the RDS of the receiver its data
+cable is plugged into, and says so when there is no cable, no signal or no RDS.
+`front_handle.gd` (`VRsdrFrontHandle`) replaces the script of an `InteractableHandle` on a
+small item: it is gripped from the front only, so a hand at the side picks up the item.
+
+**A hand works something out of reach?** XR Tools grabs the nearest handle within
+`Grab Distance` of the hand, 0.3 m by default: enough to reach the next device. Set it to
+0.16 on both `FunctionPickup` nodes.
+
+`waterfall.gd` (`VRsdrWaterfall`) shows the spectrum of the sound: the present as a curve on
+top, the last 10 seconds flowing down. `Face` is a mesh with a `ShaderMaterial` using
+`waterfall.gdshader` (set its `palette`), and the labels show the frequencies: up to 15 kHz
+in FM, half the bandwidth in AM, the bandwidth in USB and LSB. It is made for the Quest: the
+server does the FFT, and the graphics chip the scrolling and the colours.
+
+`web_picture.gd` (`VRsdrWebPicture`) shows a picture from the internet on a mesh and keeps it
+up to date; copy `gif_reader.gd` with it. `Url` is the solar and band conditions of N0NBH
+(hamqsl.com), who asks for **one download an hour at most**, and for his credit to stay
+visible: keep the whole picture. `Face` is the mesh, with a material of its own, and
+`Message` a `Label3D` shown until there is a picture. The last one is kept on disk. This
+needs internet on the machine that runs Godot, not on the radio computer.
+
 An area button (`interactable_area_button.gd`) needs a mesh assigned to `Button`, a
-collision shape, and something on the player's hand to press it, such as XR Tools'
-`poke.tscn`.
+collision shape, and something on the player's hand to press it. For the XR Tools gloves:
+add a `BoneAttachment3D` on the bone `Index_Distal_L` (or `_R`) under the hand's
+`Skeleton3D`, and XR Tools' `player/poke/poke.tscn` under it, 2.2 cm along Y. Turn off
+`Push Bodies`, or the finger pushes loose objects around.
 
 Avoid materials with **Refraction** (such as the crystal materials of the Terrain3D demo)
 on anything seen in VR: they can look different in each eye, and they are slow on a Quest.
@@ -301,6 +390,7 @@ ctest --test-dir build --output-on-failure
 | Test | What it checks |
 |---|---|
 | `receiver` | Audio of every mode from synthetic IQ, neighbouring stations, squelch, live changes |
+| `rds` | RDS from bits and through FM: errors, noise, a radio whose clock or tuning is off, changing texts |
 | `stream` | Spectrum rows; the app connection: stalled, replaced, busy port |
 | `controls` | Reading the control lists of the SDRplay and the HackRF |
 | `end_to_end` | The whole chain with a simulated radio: every command, reconnection, errors |
@@ -313,7 +403,7 @@ when CMake configures; otherwise run it by hand:
 python3 tests/e2e_test.py build/vrsdr-server --godot /path/to/Godot_v4.8
 ```
 
-`control_panel.gd` has no test here, because it needs XR Tools.
+The scripts for XR Tools have no test here, because they need that plugin.
 
 ## Troubleshooting
 
@@ -322,7 +412,9 @@ python3 tests/e2e_test.py build/vrsdr-server --godot /path/to/Godot_v4.8
 1. Does the server's terminal say `App connected from ...`? If not, compare `--listen` with
    `Port`, check `Host`, and check that `Open On Ready` is on.
 2. Is the mode right? The server's default is AM; FM stations need `--mode fm`.
-3. Does `tools/listen.py` play the station? Then the problem is in the scene: is `Speaker`
+3. Distorted, or stations in several places? The radio is overloaded: lower the gains. On
+   a HackRF, turn **Amp Enabled** off in SDR++ first.
+4. Does `tools/listen.py` play the station? Then the problem is in the scene: is `Speaker`
    assigned, and are you near it? If not, check the station and gains in the desktop SDR++.
 
 | Message or symptom | What to do |
@@ -332,8 +424,12 @@ python3 tests/e2e_test.py build/vrsdr-server --godot /path/to/Godot_v4.8
 | `No data from SDR++ Server (timed out)` | Is the radio plugged in (and, for SDRplay, the `sdrplay` service active)? Redo "Choose the radio once" |
 | `Cannot listen on ...` | Another vrsdr-server is using that port |
 | `--freq is in Hz` | 93 MHz is written 93000000 |
-| `needs vrsdr-server protocol 2` in Godot | Update the server and copy the Godot scripts again |
+| `RSP1 does not answer` on the receiver | Is it plugged in (and the `sdrplay` service active)? |
+| `RSP1 is not in SDR++` on the receiver | That SDR++ was built without its module (`sdrpp-git` on Arch has no SDRplay) |
+| `This vrsdr-server cannot choose` on the receiver | Rebuild and restart vrsdr-server |
+| `needs vrsdr-server protocol 4` in Godot | Rebuild and restart the server, and copy the Godot scripts again |
 | `is set by the AGC` | Turn the AGC off before changing that gain |
+| Sound but no RDS | Turn `rf_gain` up (HackRF: 32) with `amp` off, and use the default bandwidth. A station that is noisy even then is too weak; not every station sends RDS |
 | `sample rate is too low for fm` | Choose at least 250 kS/s |
 | The Quest never connects | Use the computer's address, not `127.0.0.1`; on Fedora, `sudo firewall-cmd --add-port=5260/tcp`; check the Internet permission |
 | The desktop SDR++ cannot reach the laptop | Start the server without `--addr 127.0.0.1`; `sudo firewall-cmd --add-port=5259/tcp`; some shared Wi-Fi also blocks this |
@@ -350,7 +446,7 @@ and change settings. Only use them on a network you trust.
 
 1. Receive, demodulate, record (done, 0.1.0)
 2. Stream audio and spectrum, with a Godot client script (done, 0.2.0)
-3. Control from the app (done, 0.3.0); FM (done, not yet released)
+3. Control from the app (done, 0.3.0); FM, RDS and the choice of SDR (done, not yet released)
 4. Spectrum zoom for the big screen
 5. The Quest app, built with Godot (separate project)
 

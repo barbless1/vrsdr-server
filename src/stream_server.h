@@ -34,8 +34,10 @@ public:
 
     void sendStatus(const std::string& json); // never dropped
     void sendError(const std::string& json);  // never dropped
+    void sendRds(const std::string& json);    // never dropped
     void sendAudio(const float* samples, size_t count); // converted to int16
     void sendSpectrum(const std::vector<uint8_t>& row);
+    void sendAudioSpectrum(const std::vector<uint8_t>& row, float topHz);
     void sendLevel(float db, bool squelchOpen);
 
 private:

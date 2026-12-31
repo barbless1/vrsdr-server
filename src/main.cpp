@@ -12,6 +12,7 @@
 #include <vector>
 #include <json.hpp>
 
+#include "audio_spectrum.h"
 #include "radio.h"
 #include "sdrpp_client.h"
 #include "stream_server.h"
@@ -202,6 +203,7 @@ int run(const Options& o) {
     bool appConnected = false;
     std::vector<dsp::complex_t> iq;
     std::vector<float> audio;
+    AudioSpectrum audioSpectrum(Receiver::AUDIO_RATE);
 
     while (!stopRequested && (limit == 0 || produced < limit)) {
         if (server) {
@@ -209,6 +211,7 @@ int run(const Options& o) {
             if (isNew) {
                 radio.appConnected();
                 server->sendStatus(radio.status());
+                server->sendRds(radio.rds());
                 std::printf("App connected from %s\n", server->clientAddress().c_str());
             }
             else if (appConnected && !server->connected()) {
@@ -225,7 +228,16 @@ int run(const Options& o) {
             }
         }
 
-        if (!client.read(packet, stopRequested)) { break; }
+        try {
+            if (!client.read(packet, stopRequested)) { break; }
+        }
+        catch (const SdrppTimeout&) {
+            const std::string reason = radio.giveUpSource();
+            if (reason.empty()) { throw; }
+            std::fprintf(stderr, "%s\n", reason.c_str());
+            if (server) { server->sendError(errorJson(reason)); }
+            continue;
+        }
 
         if (packet.type == proto::PACKET_BASEBAND) {
             decodeBaseband(packet.payload, iq);
@@ -239,6 +251,10 @@ int run(const Options& o) {
             if (wav) { wav->write(audio.data(), count); }
             if (server && server->connected()) {
                 server->sendAudio(audio.data(), count);
+                const double topHz = radio.audioTopHz();
+                audioSpectrum.process(audio.data(), count, topHz, [&](const std::vector<uint8_t>& row) {
+                    server->sendAudioSpectrum(row, static_cast<float>(topHz));
+                });
                 radio.spectrumRows(iq.data(), iq.size(), [&](const std::vector<uint8_t>& row) {
                     server->sendSpectrum(row);
                 });
@@ -262,6 +278,9 @@ int run(const Options& o) {
 
         if (server && radio.takeChanged() && server->connected()) {
             server->sendStatus(radio.status());
+        }
+        if (server && radio.takeRdsChanged() && server->connected()) {
+            server->sendRds(radio.rds());
         }
     }
 

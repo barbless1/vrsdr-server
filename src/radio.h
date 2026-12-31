@@ -46,6 +46,10 @@ public:
     void sampleRateChanged(double rate);
     void widgetListReceived(const uint8_t* data, size_t size);
 
+    // Call when the radio stays silent. If it was chosen a moment ago, goes back to
+    // the one before and returns why; otherwise returns "".
+    std::string giveUpSource();
+
     // Demodulates IQ, appending audio; calls onRow for spectrum rows.
     void process(const dsp::complex_t* iq, size_t count, std::vector<float>& audio);
     template <typename OnRow>
@@ -54,6 +58,7 @@ public:
     }
 
     float levelDb() const { return receiver->levelDb(); }
+    double audioTopHz() const { return receiver->audioTopHz(); }
     bool squelchOpen() const { return receiver->squelchOpen(); }
 
     // A newly connected app gets the spectrum until it says otherwise.
@@ -64,11 +69,17 @@ public:
     // True once after anything in status() changed.
     bool takeChanged();
 
+    // The station's RDS as JSON, "null" when there is none.
+    std::string rds() const;
+    // True once after rds() changed.
+    bool takeRdsChanged();
+
     double station() const { return stationHz; }
     double center() const { return centerHz; }
     double rate() const { return sampleRate; }
 
 private:
+    static constexpr double RDS_KEEP_HZ = 50e3; // tuning further is another station
     static constexpr size_t MAX_QUEUED = 256;
 
     std::string apply(const std::string& json); // returns why it was refused
@@ -93,8 +104,11 @@ private:
     bool changed = false;
     uint64_t acknowledged = 0; // seq of the last command handled
     std::unique_ptr<Receiver> receiver;
+    RdsInfo rdsReported;
+    double rdsStationHz = 0; // where the RDS decoder started
     std::unique_ptr<Spectrum> spectrum;
     std::vector<Control> controls;
+    std::optional<double> previousSource; // until the newly chosen SDR delivers IQ
     std::deque<std::string> queued;
     int listsExpected = 0;
     std::chrono::steady_clock::time_point askedAt;

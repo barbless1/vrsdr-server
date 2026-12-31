@@ -106,7 +106,11 @@ const Control* find(const std::vector<Control>& all, const std::string& role) {
 int main() {
     const List menu = sdrplayMenu();
     const auto controls = parseControls(menu.bytes.data(), menu.bytes.size());
-    check(controls.size() == 4, "four settings; source selector and button left out");
+    check(controls.size() == 5, "five settings; the button is left out");
+    const Control* source = find(controls, "source");
+    check(source && source->name == "SDR" && source->options.size() == 1 &&
+              source->options[0] == "SDRplay" && source->enabled,
+          "the choice of SDR");
 
     const Control* rate = find(controls, "sample_rate");
     const Control* lna = find(controls, "rf_gain");
@@ -157,6 +161,8 @@ int main() {
         check(rf->name == "LNA Gain" && rf->isFloat && rf->valueAt(0.5) == 24 && rf->valueAt(1) == 40,
               "HackRF gain from a knob");
         check(rf->checked(13) == 16 && vga->checked(99) == 62, "values land on a step");
+        const Control* amp = find(others, "amp");
+        check(amp && amp->type == Control::Type::TOGGLE && amp->value == 0, "HackRF amplifier");
         const auto change = controlAction(*rf, 24);
         float sent;
         std::memcpy(&sent, &change[change.size() - 4], 4);

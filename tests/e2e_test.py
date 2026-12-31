@@ -25,10 +25,13 @@ import wave
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(SOURCE, "tools"))
-from listen import (MSG_AUDIO, MSG_ERROR, MSG_LEVEL, MSG_SPECTRUM, MSG_STATUS,  # noqa: E402
-                    parse_status, peak, read_message, send_command)
+from listen import (MSG_AUDIO, MSG_AUDIO_SPECTRUM, MSG_ERROR, MSG_LEVEL, MSG_RDS, MSG_SPECTRUM,  # noqa: E402
+                    MSG_STATUS, parse_status, peak, read_message, send_command)
 
 IQ_RATE = 2_048_000
+RDS_RATE = 250_000            # the FM station sends RDS at this sample rate
+RDS_OFFSET = 37_500           # where vrsdr-server puts it then
+NETWORK_RATE = 1_000_000      # of the second radio
 STATION = 7_200_000          # Hz, AM
 FM_STATION = 98_000_000      # Hz, with the same tone at 50 kHz deviation
 TONE = 1000                  # Hz, AM modulation of the station
@@ -37,11 +40,70 @@ FFT_SIZE = 2048
 BIN_HZ = IQ_RATE / FFT_SIZE
 
 
+def rds_bits():
+    """19 groups, as the standard encodes them: name, text and clock of one station."""
+    def checkword(data):
+        rest = data << 10
+        for bit in range(25, 9, -1):
+            if rest >> bit & 1:
+                rest ^= 0x5B9 << (bit - 10)
+        return rest
+
+    bits = []
+
+    def group(b, c, d):
+        for data, offset in ((0xF2A1, 0x0FC), (b, 0x198), (c, 0x168), (d, 0x1B4)):
+            block = data << 10 | checkword(data) ^ offset
+            bits.extend(block >> i & 1 for i in range(25, -1, -1))
+
+    def pair(text, at):
+        return ord(text[at]) << 8 | ord(text[at + 1])
+
+    def name():
+        for i in range(4):  # programme type 10, traffic programme
+            group(1 << 10 | 10 << 5 | 1 << 3 | i, 0xE0E0, pair("TEST FM ", 2 * i))
+
+    text = "RDS all the way\x82 there\r "
+    name()
+    for i in range(6):
+        group(2 << 12 | 1 << 10 | 10 << 5 | i, pair(text, 4 * i), pair(text, 4 * i + 2))
+    name()
+    day, hour, minute = 61404, 22, 5  # 2026-12-30, 22:05 UTC; local time is an hour ahead
+    group(4 << 12 | 1 << 10 | 10 << 5 | day >> 15, day << 1 & 0xFFFF | hour >> 4,
+          (hour & 15) << 12 | minute << 6 | 2)
+    name()
+    return bits
+
+
+def rds_waveform():
+    """One value per sample at RDS_RATE: 4000 samples for each 19 bits, peak about 1.5."""
+    def pulse(t):  # in bits
+        d = 1 - 64 * t * t
+        return math.pi / 4 if abs(d) < 1e-6 else math.cos(4 * math.pi * t) / d
+
+    bits, state, points = rds_bits(), 0, []
+    for bit in bits:
+        state ^= bit
+        points.append(1 if state else -1)
+    # 19 bits hold a whole number of samples: only 4000 x 5 pulse values are needed.
+    shape = []
+    for n in range(4000):
+        at = n * 19 / 4000
+        shape.append((int(at), [pulse(at % 1 - k - 0.25) - pulse(at % 1 - k - 0.75)
+                                for k in range(-2, 3)]))
+    out = []
+    for start in range(0, len(points), 19):
+        for bit, values in shape:
+            out.append(sum(points[(start + bit + k) % len(points)] * v
+                           for k, v in zip(range(-2, 3), values)))
+    return out
+
+
 class FakeRadio:
     """Speaks just enough rtl_tcp to act as a radio receiving an AM and an FM station.
 
-    Data goes out in 10 ms blocks, each a whole number of cycles of any multiple of
-    100 Hz, so one block can be repeated for ever."""
+    The signal is 10 ms long, a whole number of cycles of any multiple of 100 Hz, and is
+    repeated for ever. Only at RDS_RATE does the FM station send RDS: that takes longer."""
 
     def __init__(self):
         self.server = socket.create_server(("127.0.0.1", 0))
@@ -74,8 +136,23 @@ class FakeRadio:
         except OSError:
             pass
 
+    def _rds_signal(self):
+        samples = bytearray()
+        phase = 0.0
+        for n, rds in enumerate(rds_waveform()):
+            t = n / RDS_RATE
+            deviation = (50_000 * math.sin(2 * math.pi * TONE * t)
+                         + 2_000 * rds * math.cos(2 * math.pi * 57_000 * t))
+            phase += 2 * math.pi * (RDS_OFFSET + deviation) / RDS_RATE
+            samples.append(round(128 + 127 * 0.4 * math.cos(phase)))
+            samples.append(round(128 + 127 * 0.4 * math.sin(phase)))
+        return bytes(samples)
+
     def _block(self, center, rate):
         if (center, rate) not in self.blocks:
+            if rate == RDS_RATE and FM_STATION - center == RDS_OFFSET:
+                self.blocks[center, rate] = self._rds_signal()
+                return self.blocks[center, rate]
             is_fm = abs(FM_STATION - center) < rate / 2
             offset = (FM_STATION if is_fm else STATION) - center
             if abs(offset) >= rate / 2:  # out of the received spectrum: no station
@@ -100,8 +177,13 @@ class FakeRadio:
             while self.center is None:
                 time.sleep(0.01)
             due = time.monotonic()
+            at = 0
             while True:
-                connection.sendall(self._block(self.center, self.rate))
+                size = self.rate // 100 * 2
+                block = self._block(self.center, self.rate)
+                at %= len(block)
+                connection.sendall((block[at:] + block)[:size] if at else block[:size])
+                at += size
                 due += 0.01
                 time.sleep(max(0.0, due - time.monotonic()))
         except OSError:
@@ -210,11 +292,19 @@ class AppLink:
         self.sock, self.status = connect(port)
         self.sequence = 0
         self.errors = []
+        self.rds = None
+        self.sound = None  # (highest frequency, row) of the audio spectrum
+        self.sound_rows = 0
 
     def read(self):
         kind, payload = read_message(self.sock)
         if kind == MSG_STATUS:
             self.status = parse_status(payload)
+        elif kind == MSG_RDS:
+            self.rds = json.loads(payload)
+        elif kind == MSG_AUDIO_SPECTRUM:
+            self.sound = (struct.unpack_from("<f", payload)[0], payload[4:])
+            self.sound_rows += 1
         elif kind == MSG_ERROR:
             self.errors.append(json.loads(payload)["error"])
         return kind, payload
@@ -428,7 +518,7 @@ def check_fm(start_server, radio):
 
 
 def check_godot_silence(godot, project):
-    print("11. the Godot client: gives up on a server that went silent")
+    print("13. the Godot client: gives up on a server that went silent")
     with socket.create_server(("127.0.0.1", 0)) as server:
         server.settimeout(20)
         app = subprocess.Popen(
@@ -448,8 +538,117 @@ def check_godot_silence(godot, project):
     assert 5 < waited < 12, f"reconnected after {waited:.1f} s"
 
 
+def check_sound(app, top):
+    """The audio spectrum must have one peak, at TONE."""
+    assert app.sound[0] == top and len(app.sound[1]) == 256, app.sound
+    row = app.sound[1]
+    strongest = max(range(256), key=row.__getitem__)
+    assert abs((strongest + 0.5) * top / 256 - TONE) < top / 128, strongest
+    assert row[200] < row[strongest] - 90, "no silence above the tone"  # 50 dB
+
+
+def check_rds(start_server):
+    print("9. RDS")
+    process = start_server(port := free_port(), "--freq", str(FM_STATION), "--mode", "fm")
+    app = AppLink(port)
+    app.wait(lambda: app.status["controls"], "the radio's controls")
+    before = app.control("sample_rate")["value"]
+    low = next(i for i, name in enumerate(app.control("sample_rate")["options"])
+               if name.startswith("250"))
+    assert app.send("control", low, id="sample_rate") == []
+    expected = {"pi": "F2A1", "name": "TEST FM", "text": "RDS all the wayé there", "type": 10,
+                "type_name": "Pop music", "tp": True, "ta": False,
+                "time": "2026-12-30T23:05+01:00"}
+    app.wait(lambda: app.rds == expected, f"RDS, last {app.rds}")
+    app.sound_rows = 0
+    assert share(app.listen(settle=0)[0], TONE) > 0.95, "audio of a station with RDS"
+    check_sound(app, 15_000)
+    assert 18 <= app.sound_rows <= 22, f"{app.sound_rows} audio spectrum rows in a second"
+
+    # An app that connects later is told at once.
+    app.sock.close()
+    app = AppLink(port)
+    app.wait(lambda: app.rds is not None, "RDS for the new app")
+    assert app.rds == expected, app.rds
+    # Fine tuning keeps it; another frequency or mode does not.
+    assert app.send("frequency", FM_STATION + 10_000) == []
+    app.listen(0.5)
+    assert app.rds == expected, app.rds
+    assert app.send("frequency", FM_STATION + 200_000) == []
+    app.wait(lambda: app.rds is None, "no RDS on another frequency")
+    assert app.send("frequency", FM_STATION) == []
+    app.wait(lambda: app.rds and app.rds["name"], "RDS again")
+    assert app.send("mode", "am") == []
+    app.wait(lambda: app.rds is None, "no RDS in AM")
+    app.wait(lambda: app.sound[0] == 5_000, "the audio spectrum of AM")
+    assert app.send("control", before, id="sample_rate") == []
+    app.wait(lambda: app.status["span_hz"] == IQ_RATE, "the old sample rate")
+    app.sock.close()
+    stop(process)
+
+
+def feed_network_source(port):
+    """A second "radio": sends IQ to SDR++'s Network source, tuned 100 kHz below STATION."""
+    samples = bytearray()
+    for n in range(NETWORK_RATE // 100):
+        at = n / NETWORK_RATE
+        envelope = 13000 * (1 + 0.5 * math.sin(2 * math.pi * TONE * at))
+        phase = 2 * math.pi * 100_000 * at
+        samples += struct.pack("<hh", round(envelope * math.cos(phase)),
+                               round(envelope * math.sin(phase)))
+    server = socket.create_server(("127.0.0.1", port))
+
+    def serve():
+        while True:
+            connection, _ = server.accept()
+            due = time.monotonic()
+            try:
+                while True:
+                    connection.sendall(samples)
+                    due += 0.01
+                    time.sleep(max(0.0, due - time.monotonic()))
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def check_source(start_server, network_port):
+    print("10. choose another SDR")
+    port = free_port()
+    process = start_server(port)
+    app = AppLink(port)
+    app.wait(lambda: app.status["controls"], "the radio's controls")
+    names = app.control("source")["options"]
+
+    def selected():
+        return names[int(app.control("source")["value"])]
+
+    # One that delivers nothing: the server goes back by itself, 5 s later.
+    assert selected() == "RTL-TCP", app.status
+    app.post("control", names.index("Network"), id="source")
+    app.wait(lambda: app.errors, "the reason")
+    assert "No signal from Network" in app.errors[0], app.errors
+    app.errors.clear()
+    app.wait(lambda: selected() == "RTL-TCP", "the SDR before")
+    assert share(app.listen()[0], TONE) > 0.95, "audio again"
+
+    # One that works, and back.
+    feed_network_source(network_port)
+    assert app.send("control", names.index("Network"), id="source") == []
+    app.wait(lambda: app.status["span_hz"] == NETWORK_RATE, "its sample rate")
+    assert selected() == "Network", app.status
+    assert share(app.listen()[0], TONE) > 0.95, "audio from the other SDR"
+    assert app.send("control", names.index("RTL-TCP"), id="source") == []
+    app.wait(lambda: app.status["span_hz"] == IQ_RATE, "the first sample rate")
+    assert share(app.listen()[0], TONE) > 0.95, "audio from the first SDR"
+    assert any(c["role"] == "rf_gain" for c in app.status["controls"]), app.status
+    app.sock.close()
+    stop(process)
+
+
 def check_godot_controls(godot, start_server, radio, project):
-    print("10. every setting through the Godot client")
+    print("12. every setting through the Godot client")
     port = free_port()
     process = start_server(port)
     radio.received.clear()
@@ -538,7 +737,7 @@ def check_streaming(start_server, root):
 
 
 def check_godot(godot, start_server, root, project):
-    print("9. the Godot client: server starts late, restarts, then stalls")
+    print("11. the Godot client: server starts late, restarts, then stalls")
     port = free_port()
     with open(os.path.join(root, "godot.log"), "w+") as log:
         app = subprocess.Popen(
@@ -590,6 +789,11 @@ def main():
     with tempfile.TemporaryDirectory() as root:
         with open(os.path.join(root, "config.json"), "w") as f:
             json.dump({"source": "RTL-TCP"}, f)
+        network_port = free_port()
+        with open(os.path.join(root, "network_source_config.json"), "w") as f:
+            json.dump({name: {"host": "127.0.0.1", "port": network_port, "samplerate": NETWORK_RATE,
+                              "protocol": "TCP (Client)", "sampleType": "Int16"}
+                       for name in ("Network Source", "Network")}, f)
         with open(os.path.join(root, "rtl_tcp_config.json"), "w") as f:
             json.dump({"host": "127.0.0.1", "port": radio.port, "sampleRate": IQ_RATE}, f)
 
@@ -660,6 +864,8 @@ def main():
                 check_streaming(start_server, root)
                 check_controls(start_server, radio)
                 check_fm(start_server, radio)
+                check_rds(start_server)
+                check_source(start_server, network_port)
 
                 listen_port = free_port()
                 result = run("--listen", str(listen_port), "--seconds", "1")

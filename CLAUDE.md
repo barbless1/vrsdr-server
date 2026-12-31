@@ -51,7 +51,7 @@ Read `INDEX.md` (code map, protocol) and `README.md` (install, run) before chang
 
 ## State at version 0.3.0
 
-Works: AM, USB, LSB, FM (mono, added after 0.3.0); tuning; bandwidth; squelch and level; LNA gain, IF gain, IF AGC and
+Works: AM, USB, LSB, FM (mono, added after 0.3.0); RDS (after 0.3.0); tuning; bandwidth; squelch and level; LNA gain, IF gain, IF AGC and
 sample rate; spectrum on/off; WAV recording; `godot/vrsdr_client.gd` and
 `godot/control_panel.gd` (XR Tools knobs and buttons).
 
@@ -59,18 +59,40 @@ The owner has heard the radio in Godot and turned the tuning knob by hand in VR,
 from the Arch PC to the headset (WiVRn): the frequency follows the knob, and a knob held still stays put.
 The tests use a simulated radio and headless
 Godot; `control_panel.gd` has no test in this repository (it needs XR Tools). Not yet
-verified: gain controls on a physical radio (RSP1 or HackRF), the app running on the Quest
+verified: radio controls on the RSP1, and on the HackRF anything but `rf_gain` (heard to
+work 2026-12-30; its amp, "Amp Enabled", overloads on strong FM stations), the app running on the Quest
 itself, and the server on Fedora. `vrsdr_client.gd` creates new arrays for incoming audio; its cost on the Quest
 has not been measured.
 
-## Next task: try FM and the gains on a real radio
+## Next task: try the source knob by hand
 
-Mode `fm` and the HackRF gain names are tested with simulated data only. Listen to an FM
-station (`--mode fm`), check the level, then turn `rf_gain` and `if_gain`.
+The app project has the owner's own desk (`3D_models/desk.blend`, scaled by `make_desk.py`),
+a metal shelf and one receiver, `receiver/receiver.tscn`, that can be carried by its
+handle. A knob clicks between the SDRs (HackRF, RSP1). The owner tried one receiver per SDR
+and decided against it: do not bring it back. The models come from Blender scripts outside
+both projects (`~/VRsdr/receiver_source` on the Arch PC). The owner has used the receiver in
+VR and finds it natural. New and only tested with simulated hands and radios: the source knob.
 
-- Details and the reasons for the numbers: `INDEX.md`, "Receiver chain".
-- `control_panel.gd` has FM on the mode button and 10 kHz per degree in FM. The owner's
-  scene only has the tuning knob so far: gain and squelch knobs and buttons are to be built.
+- The RDS decoder, `rds_decoder/rds_decoder.tscn` (`rds_screen.gd`), works: POWER switch,
+  DISPLAY knob (brightness), lamps, and live RDS while its cable is in a receiver. One
+  digital screen: the owner did not want needles. The hands were tested in
+  simulation only; the RDS on real stations (HackRF, 2026-12-31): 99.4, 101.8 and 104.6 MHz
+  work with `rf_gain` 32, 94.3 MHz is too weak for RDS on this aerial. Model: `make_rds_decoder.py`, which also writes `3D_models/rds_decoder.blend`.
+- Every control that is visible must work: the owner tried the decoder's switch when it was
+  decoration, and the hand took the receiver's knobs instead. `grab_distance` is 0.16 in
+  `player.tscn` for that reason.
+- The solar screen, `solar_screen/solar_screen.tscn` (`web_picture.gd`), stands on the desk's
+  upper board, far right: N0NBH's picture from hamqsl.com, at most one download an hour (his
+  request). Not yet seen in the headset. Model: `make_solar_screen.py`.
+- The audio screen, `audio_screen/audio_screen.tscn` (`waterfall.gd`), stands in the middle of
+  the upper board: waterfall of the sound, FFT on the server. Not yet seen in the headset.
+  Model: `make_audio_screen.py`.
+- **Next (asked for 2026-12-31): the spectrum room**, a big room with a curved radio spectrum
+  around the player, the other part of the shack. The server computes; `waterfall.gdshader`
+  (rows used in turns, one texture updated in place) is meant to be reused.
+- The RSP1 cannot work on the Arch PC (no SDRplay module in its SDR++).
+- Then: the RSP1 on the Fedora laptop (AGC, IF gain, shortwave).
+- Details and the reasons for the FM numbers: `INDEX.md`, "Receiver chain".
 
 ## After that
 

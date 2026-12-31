@@ -3,6 +3,7 @@
 #pragma once
 #include <csignal>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <dsp/types.h>
@@ -20,6 +21,11 @@ struct Packet {
     double argument() const;
 };
 
+// The server sent nothing for a while; the connection itself is fine.
+struct SdrppTimeout : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class SdrppClient {
 public:
     // timeoutSeconds limits connecting and the longest silence between bytes.
@@ -28,7 +34,8 @@ public:
     SdrppClient(const SdrppClient&) = delete;
     SdrppClient& operator=(const SdrppClient&) = delete;
 
-    // Reads one whole packet. Returns false once *stop becomes non-zero.
+    // Reads one whole packet. Returns false once stop becomes non-zero. Throws
+    // SdrppTimeout if no packet begins in time.
     bool read(Packet& packet, const volatile std::sig_atomic_t& stop);
 
     void start();
@@ -44,7 +51,8 @@ public:
 
 private:
     void send(proto::Command command, const void* args = nullptr, size_t size = 0);
-    bool receive(uint8_t* data, size_t size, const volatile std::sig_atomic_t& stop);
+    bool receive(uint8_t* data, size_t size, const volatile std::sig_atomic_t& stop,
+                 bool newPacket = false);
     void close();
 
     int fd = -1;

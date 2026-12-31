@@ -79,7 +79,8 @@ void SdrppClient::close() {
     fd = -1;
 }
 
-bool SdrppClient::receive(uint8_t* data, size_t size, const volatile std::sig_atomic_t& stop) {
+bool SdrppClient::receive(uint8_t* data, size_t size, const volatile std::sig_atomic_t& stop,
+                          bool newPacket) {
     size_t done = 0;
     while (done < size) {
         if (stop) { return false; }
@@ -94,8 +95,10 @@ bool SdrppClient::receive(uint8_t* data, size_t size, const volatile std::sig_at
             continue;
         }
         else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            throw std::runtime_error("No data from SDR++ Server (timed out). "
-                                     "Is the radio plugged in and selected as the source?");
+            const char* what = "No data from SDR++ Server (timed out). "
+                               "Is the radio plugged in and selected as the source?";
+            if (newPacket && done == 0) { throw SdrppTimeout(what); }
+            throw std::runtime_error(what);
         }
         else {
             throw std::runtime_error(std::string("Receive failed: ") + std::strerror(errno));
@@ -106,7 +109,7 @@ bool SdrppClient::receive(uint8_t* data, size_t size, const volatile std::sig_at
 
 bool SdrppClient::read(Packet& packet, const volatile std::sig_atomic_t& stop) {
     uint8_t header[proto::HEADER_SIZE];
-    if (!receive(header, sizeof(header), stop)) { return false; }
+    if (!receive(header, sizeof(header), stop, true)) { return false; }
 
     uint32_t size;
     std::memcpy(&packet.type, header, sizeof(uint32_t));

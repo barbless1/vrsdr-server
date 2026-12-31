@@ -65,6 +65,7 @@ void Radio::rebuild(Mode mode, double bandwidth) {
     auto next = std::make_unique<Receiver>(settings); // throws before anything changes
     next->setSquelch(squelch);
     receiver = std::move(next);
+    rdsStationHz = stationHz;
     spectrum = std::make_unique<Spectrum>(config.fftSize, sampleRate, config.fps);
 }
 
@@ -126,6 +127,10 @@ void Radio::tune(double hz) {
     stationHz = hz;
     keepInSpectrum(now.bandwidth, now.mode);
     receiver->setStationOffset(stationHz - centerHz);
+    if (std::abs(stationHz - rdsStationHz) >= RDS_KEEP_HZ) {
+        receiver->resetRds();
+        rdsStationHz = stationHz;
+    }
 }
 
 std::string Radio::apply(const std::string& text) {
@@ -233,19 +238,41 @@ void Radio::setControl(const std::string& key, const double* value, const double
     if (next == control.value) { return; }
     const bool restart = !control.enabled;
     const std::vector<uint8_t> action = controlAction(control, next);
+    const double before = control.value;
     control.value = next; // until the new widget list arrives
 
+    if (control.role == "source" && !previousSource) { previousSource = before; }
     if (restart) { sdr.stop(); }
     sdr.sendControlAction(action);
     expectControls();
     if (restart) {
+        if (control.role == "source") { sdr.setFrequency(centerHz); } // new to this SDR
         sdr.start();
         askForControls(); // greyed-out states depend on the radio running
     }
 }
 
+std::string Radio::giveUpSource() {
+    if (!previousSource) { return ""; }
+    const double previous = *previousSource;
+    previousSource.reset();
+    const auto source = std::find_if(controls.begin(), controls.end(),
+                                     [](const Control& c) { return c.role == "source"; });
+    if (source == controls.end() || previous < 0 || previous >= source->options.size()) { return ""; }
+    const std::string silent = source->options[static_cast<size_t>(source->value)];
+    setControl("source", &previous, nullptr);
+    previousSource.reset(); // if that one is silent too, there is nowhere to go
+    changed = true;
+    return "No signal from " + silent + ": is it plugged in? Back to " +
+           source->options[static_cast<size_t>(previous)];
+}
+
 void Radio::sampleRateChanged(double rate) {
     if (rate == sampleRate) { return; }
+    if (rate < modeInfo(Mode::AM).ifSampleRate) { // e.g. a source that is not set up
+        std::fprintf(stderr, "Warning: ignoring a sample rate of %.0f\n", rate);
+        return;
+    }
     sampleRate = rate;
     changed = true;
     // A narrower spectrum may not hold a wide FM channel, or FM at all.
@@ -274,6 +301,7 @@ void Radio::widgetListReceived(const uint8_t* data, size_t size) {
 }
 
 void Radio::process(const dsp::complex_t* iq, size_t count, std::vector<float>& audio) {
+    if (previousSource && !waiting()) { previousSource.reset(); } // the new SDR works
     receiver->process(iq, count, audio);
 }
 
@@ -289,6 +317,22 @@ bool Radio::takeChanged() {
     const bool was = changed;
     changed = false;
     return was;
+}
+
+bool Radio::takeRdsChanged() {
+    if (receiver->rds() == rdsReported) { return false; }
+    rdsReported = receiver->rds();
+    return true;
+}
+
+std::string Radio::rds() const {
+    const RdsInfo& r = receiver->rds();
+    if (r.pi < 0) { return "null"; }
+    char pi[8];
+    std::snprintf(pi, sizeof(pi), "%04X", static_cast<unsigned>(r.pi) & 0xFFFF);
+    return json({ { "pi", pi }, { "name", r.name }, { "text", r.text },
+                  { "type", std::max(r.type, 0) }, { "type_name", rdsTypeName(r.type) },
+                  { "tp", r.tp }, { "ta", r.ta }, { "time", r.time } }).dump();
 }
 
 std::string Radio::status() const {

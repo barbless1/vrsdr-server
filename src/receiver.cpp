@@ -17,6 +17,8 @@ constexpr double AM_DC_BLOCK = 100.0;
 // volume the same at every bandwidth. 75 kHz comes out as full scale.
 constexpr double FM_DEVIATION = 75000.0;
 constexpr double FM_DEEMPHASIS = 50e-6; // Europe; 75e-6 in the Americas
+constexpr double AFC_LIMIT = 30e3; // Hz; further away could be the next station
+constexpr double AFC_MAX_RATIO = 1.4; // mean of power^2 / (mean power)^2
 // Same filter as SDR++'s BroadcastFM: removes the 19 kHz pilot and what is above it.
 constexpr double FM_AUDIO_CUTOFF = 15000.0;
 constexpr double FM_AUDIO_TRANSITION = 4000.0;
@@ -72,6 +74,7 @@ Receiver::Receiver(const ReceiverSettings& s) : current(s) {
         fm = std::make_unique<dsp::demod::Quadrature>();
         fm->init(nullptr, FM_DEVIATION, rate);
         deemphasis.init(nullptr, FM_DEEMPHASIS, rate);
+        resetRds();
     }
     else {
         ssb = std::make_unique<dsp::demod::SSB<float>>();
@@ -101,7 +104,13 @@ Receiver::Receiver(const ReceiverSettings& s) : current(s) {
 void Receiver::setStationOffset(double hz) {
     ReceiverSettings next = current;
     next.stationOffset = hz;
-    vfo.setOffset(checkedChannelOffset(next)); // phase continuous: no click
+    const double offset = checkedChannelOffset(next);
+    // Tuning in small steps, the channel stays on the station while it can.
+    const double moved = hz - current.stationOffset;
+    correction = std::abs(moved) > 2 * AFC_LIMIT || !fm
+        ? 0.0 : std::clamp(correction - moved, -AFC_LIMIT, AFC_LIMIT);
+    error = 0;
+    vfo.setOffset(offset + correction); // phase continuous: no click
     current = next;
 }
 
@@ -110,7 +119,7 @@ void Receiver::setBandwidth(double hz) {
     next.bandwidth = hz > 0 ? hz : modeInfo(next.mode).defaultBandwidth;
     const double channelOffset = checkedChannelOffset(next);
     vfo.setBandwidth(next.bandwidth);
-    vfo.setOffset(channelOffset);
+    vfo.setOffset(channelOffset + correction);
     if (am) { am->setBandwidth(next.bandwidth); }
     else if (ssb) { ssb->setBandwidth(next.bandwidth); }
     current = next;
@@ -120,6 +129,37 @@ void Receiver::setSquelch(std::optional<float> thresholdDb) {
     squelch = thresholdDb;
     quiet = 0;
     open = !squelch || level >= *squelch;
+}
+
+// Automatic frequency control. The mean of the demodulated signal is the distance of the
+// station from the middle of the channel. Off-centre, the filter cuts one side of the
+// station: the sound hardly suffers, RDS is lost.
+void Receiver::centre(size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const double power = static_cast<double>(channel[i].re) * channel[i].re +
+                             static_cast<double>(channel[i].im) * channel[i].im;
+        errorSum += demodulated[i];
+        powerSum += power;
+        power2Sum += power * power;
+    }
+    measured += count;
+    const double seconds = measured / modeInfo(Mode::FM).ifSampleRate;
+    if (seconds < 0.02) { return; }
+
+    // One station alone has a steady power; noise, or two stations, do not (ratio 2).
+    const bool clean = power2Sum * measured < AFC_MAX_RATIO * powerSum * powerSum;
+    const double mean = errorSum / measured * FM_DEVIATION;
+    errorSum = powerSum = power2Sum = 0;
+    measured = 0;
+    error += (1.0 - std::exp(-seconds / 0.2)) * ((clean ? mean : 0.0) - error);
+    correcting = clean && std::abs(error) > (correcting ? 500.0 : 2000.0);
+    if (!correcting) { return; }
+
+    const double next = std::clamp(correction + (1.0 - std::exp(-seconds / 0.2)) * error,
+                                   -AFC_LIMIT, AFC_LIMIT);
+    error -= next - correction;
+    correction = next;
+    vfo.setOffset(nominalOffset() + correction);
 }
 
 // count IF samples are in channel: measure them and decide whether to pass audio.
@@ -142,6 +182,20 @@ void Receiver::updateSquelch(size_t count) {
     }
 }
 
+double Receiver::audioTopHz() const {
+    if (current.mode == Mode::FM) { return FM_AUDIO_CUTOFF; }
+    return current.mode == Mode::AM ? current.bandwidth / 2 : current.bandwidth;
+}
+
+const RdsInfo& Receiver::rds() const {
+    static const RdsInfo none;
+    return rdsReceiver ? rdsReceiver->info() : none;
+}
+
+void Receiver::resetRds() {
+    if (fm) { rdsReceiver = std::make_unique<RdsReceiver>(modeInfo(Mode::FM).ifSampleRate); }
+}
+
 Receiver::~Receiver() {
     dsp::taps::free(audioTaps);
 }
@@ -157,6 +211,8 @@ void Receiver::process(const dsp::complex_t* iq, size_t count, std::vector<float
             }
             else if (fm) {
                 fm->process(n, channel.data(), demodulated.data());
+                centre(static_cast<size_t>(n));
+                rdsReceiver->process(demodulated.data(), static_cast<size_t>(n));
                 deemphasis.process(n, demodulated.data(), demodulated.data());
             }
             else {
