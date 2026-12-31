@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "net.h"
 #include "stream_protocol.h"
 
 namespace vrsdr {
@@ -21,7 +22,7 @@ public:
     StreamServer& operator=(const StreamServer&) = delete;
 
     uint16_t port() const { return boundPort; }
-    bool connected() const { return client >= 0; }
+    bool connected() const { return client != net::NONE; }
     const std::string& clientAddress() const { return peer; }
 
     // Accepts a new app (it replaces the current one), sends pending data, reads
@@ -46,8 +47,8 @@ private:
     void flush();
     void dropClient();
 
-    int listener = -1;
-    int client = -1;
+    net::Socket listener = net::NONE;
+    net::Socket client = net::NONE;
     uint16_t boundPort = 0;
     std::string peer;
     std::vector<uint8_t> backlog; // to the app

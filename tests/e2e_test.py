@@ -4,14 +4,13 @@
 The radio is a fake rtl_tcp server, so no SDR hardware is needed. SDR++ runs with
 a temporary configuration directory and never touches your own settings.
 
-    python3 tests/e2e_test.py build/vrsdr-server [--sdrpp PATH] [--godot PATH]
-
-With --godot, the client script in godot/ is also run in a headless Godot.
+    python3 tests/e2e_test.py build/vrsdr-server [--sdrpp PATH]
 """
 import argparse
 import json
 import math
 import os
+import random
 import shutil
 import signal
 import socket
@@ -159,6 +158,7 @@ class FakeRadio:
                 self.blocks[center, rate] = bytes([128]) * (rate // 100 * 2)
                 return self.blocks[center, rate]
             samples = bytearray()
+            noise = random.Random(1)
             for n in range(rate // 100):
                 t = n / rate
                 envelope = 0.4 * (1 + 0.5 * math.sin(2 * math.pi * TONE * t))
@@ -166,8 +166,9 @@ class FakeRadio:
                 if is_fm:
                     envelope = 0.4
                     phase -= 50_000 / TONE * math.cos(2 * math.pi * TONE * t)
-                samples.append(round(128 + 127 * envelope * math.cos(phase)))
-                samples.append(round(128 + 127 * envelope * math.sin(phase)))
+                # A trace of noise: without any, the rounding turns into false stations.
+                samples.append(round(128 + 127 * envelope * math.cos(phase) + noise.gauss(0, 0.7)))
+                samples.append(round(128 + 127 * envelope * math.sin(phase) + noise.gauss(0, 0.7)))
             self.blocks[center, rate] = bytes(samples)
         return self.blocks[center, rate]
 
@@ -517,27 +518,6 @@ def check_fm(start_server, radio):
     stop(process)
 
 
-def check_godot_silence(godot, project):
-    print("13. the Godot client: gives up on a server that went silent")
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        server.settimeout(20)
-        app = subprocess.Popen(
-            [godot, "--headless", "--path", project, "--script", "res://godot_client_test.gd",
-             "--", str(server.getsockname()[1])],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            first, _ = server.accept()  # and then sends nothing
-            began = time.monotonic()
-            second, _ = server.accept()
-            waited = time.monotonic() - began
-            first.close()
-            second.close()
-        finally:
-            app.kill()
-            app.wait()
-    assert 5 < waited < 12, f"reconnected after {waited:.1f} s"
-
-
 def check_sound(app, top):
     """The audio spectrum must have one peak, at TONE."""
     assert app.sound[0] == top and len(app.sound[1]) == 256, app.sound
@@ -647,42 +627,6 @@ def check_source(start_server, network_port):
     stop(process)
 
 
-def check_godot_controls(godot, start_server, radio, project):
-    print("12. every setting through the Godot client")
-    port = free_port()
-    process = start_server(port)
-    radio.received.clear()
-    result = run_godot(godot, project, "godot_control_test.gd", port)
-    stop(process)
-    assert result["failed"] == [], result
-    assert (13, 28) in radio.received, radio.received
-    print(f"   {result['checks']:.0f} checks passed")
-
-
-def make_godot_project(root):
-    project = os.path.join(root, "godot")
-    os.makedirs(project)
-    with open(os.path.join(project, "project.godot"), "w") as f:
-        f.write('config_version=5\n\n[application]\n\nconfig/name="vrsdr client test"\n')
-    for name in ("godot/vrsdr_client.gd", "tests/godot_client_test.gd",
-                 "tests/godot_control_test.gd"):
-        shutil.copy(os.path.join(SOURCE, name), project)
-    return project
-
-
-def godot_result(output):
-    lines = [line for line in output.splitlines() if line.startswith("RESULT ")]
-    assert lines and "SCRIPT ERROR" not in output, output
-    return json.loads(lines[0][len("RESULT "):])
-
-
-def run_godot(godot, project, script, port):
-    done = subprocess.run(
-        [godot, "--headless", "--path", project, "--script", "res://" + script, "--", str(port)],
-        capture_output=True, text=True, timeout=90)
-    return godot_result(done.stdout + done.stderr)
-
-
 def check_streaming(start_server, root):
     print("5. stream audio and spectrum to an app")
     port = free_port()
@@ -736,49 +680,54 @@ def check_streaming(start_server, root):
     assert recorded > elapsed - 2, f"the stream stalled: {recorded:.1f} s in {elapsed:.1f} s"
 
 
-def check_godot(godot, start_server, root, project):
-    print("11. the Godot client: server starts late, restarts, then stalls")
-    port = free_port()
-    with open(os.path.join(root, "godot.log"), "w+") as log:
-        app = subprocess.Popen(
-            [godot, "--headless", "--path", project, "--script", "res://godot_client_test.gd",
-             "--", str(port)], stdout=log, stderr=subprocess.STDOUT)
-        try:
-            time.sleep(2)  # the client has to keep retrying
-            first = start_server(port)
-            wait_for_line(first, "App connected")
-            time.sleep(1.5)
-            stop(first)
-            second = start_server(port)
-            wait_for_line(second, "App connected")
-            time.sleep(1.5)
-            second.send_signal(signal.SIGSTOP)  # like a Wi-Fi drop-out...
-            time.sleep(0.8)
-            second.send_signal(signal.SIGCONT)  # ...which ends in a burst
-            app.wait(timeout=60)
-            stop(second)
-        finally:
-            app.kill()
-        log.seek(0)
-        output = log.read()
+def check_seek(start_server):
+    print("11. search for the next station")
+    process = start_server(port := free_port(), "--freq", "95000000", "--mode", "fm")
+    app = AppLink(port)
+    app.wait(lambda: app.status["controls"], "the radio's controls")
+    assert (app.status["seeking"], app.status["found_hz"]) == (False, None), app.status
 
-    result = godot_result(output)
-    assert result["connections"] == 2, result
-    assert result["audio_seconds"] >= 7, result
-    assert result["purity"] > 0.95, result
-    assert result["rows"] > 60, result
-    assert abs(result["peak_hz"] - STATION) <= 1.5 * BIN_HZ, result
-    assert result["playing"] and 0 <= result["underruns"] <= 5, result
-    assert 0 <= result["delay_ms"] <= 350, result  # the client caught up again
-    print(f"   tone purity {result['purity']:.4f}, {result['rows']:.0f} rows, "
-          f"{result['underruns']:.0f} underruns, {result['delay_ms']:.0f} ms buffered at the end")
+    def found():
+        app.wait(lambda: not app.status["seeking"], "a station")
+        return app.status["found_hz"]
+
+    assert app.send("seek", True) == []
+    assert app.status["seeking"], app.status
+    assert found() == app.status["station_hz"] == FM_STATION, app.status
+    assert share(app.listen()[0], TONE) > 0.95, "the sound of the station found"
+    # Round the band to the same one; no sound meanwhile.
+    assert app.send("seek", True) == []
+    assert app.status["seeking"] and max(map(abs, app.listen(1.5)[0])) == 0, "sound while searching"
+    # Stopped, it is back on the last station.
+    assert app.send("seek", False) == []
+    assert (app.status["seeking"], app.status["found_hz"]) == (False, None), app.status
+    assert app.status["station_hz"] == FM_STATION, app.status
+    assert share(app.listen()[0], TONE) > 0.95, "sound after stopping"
+    # Tuning by hand ends the search where the hand puts it; a new mode does too.
+    assert app.send("seek", True) == []
+    assert app.send("frequency", FM_STATION + 1_000_000) == []
+    assert not app.status["seeking"] and app.status["station_hz"] == FM_STATION + 1_000_000
+    assert app.send("seek", True) == []
+    assert app.send("mode", "am") == []
+    assert not app.status["seeking"] and app.status["mode"] == "am"
+    assert app.send("frequency", STATION + 50_000) == []
+    assert app.send("seek", True) == []
+    assert found() == STATION, app.status
+    assert app.send("seek", 3), "a number was accepted"
+    # An app that leaves during a search: the next one finds the station, not the search.
+    assert app.send("seek", True) == []
+    app.sock.close()
+    app = AppLink(port)
+    app.wait(lambda: not app.status["seeking"], "the end of the search")
+    assert app.status["station_hz"] == STATION, app.status
+    app.sock.close()
+    stop(process)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("binary", help="path to vrsdr-server")
     parser.add_argument("--sdrpp", default=shutil.which("sdrpp"), help="SDR++ executable")
-    parser.add_argument("--godot", help="Godot 4 executable, to test the client script")
     args = parser.parse_args()
     if not args.sdrpp:
         sys.exit("sdrpp not found; pass --sdrpp PATH")
@@ -866,6 +815,7 @@ def main():
                 check_fm(start_server, radio)
                 check_rds(start_server)
                 check_source(start_server, network_port)
+                check_seek(start_server)
 
                 listen_port = free_port()
                 result = run("--listen", str(listen_port), "--seconds", "1")
@@ -875,12 +825,6 @@ def main():
                 with socket.create_server(("0.0.0.0", listen_port)):
                     result = run("--listen", str(listen_port), "--seconds", "1")
                 assert result.returncode == 1 and "Cannot listen" in result.stderr, result.stderr
-
-                if args.godot:
-                    project = make_godot_project(root)
-                    check_godot(args.godot, start_server, root, project)
-                    check_godot_controls(args.godot, start_server, radio, project)
-                    check_godot_silence(args.godot, project)
             finally:
                 for process in started:
                     process.kill()

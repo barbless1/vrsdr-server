@@ -1,11 +1,12 @@
 # Codebase index
 
 Version 0.3.0. Update this file and the README with every change.
+The Godot app is not here: `~/VRsdr` on the Arch PC, with its own README and tests.
 
 ```
 vrsdr-server/
 ├── CMakeLists.txt          build, SDR++ pin, tests
-├── README.md               what it is, install, run, use from Godot
+├── README.md               what it is, install, run, radio controls
 ├── INDEX.md                this file
 ├── LICENSE                 GPL-3.0
 ├── .gitignore
@@ -13,6 +14,8 @@ vrsdr-server/
 │   ├── main.cpp            command line and main loop
 │   ├── radio.h             settings, controls and the app's commands
 │   ├── radio.cpp
+│   ├── net.h               sockets, the same on Linux and Windows
+│   ├── net.cpp
 │   ├── source_controls.h   the radio's controls as SDR++ describes them
 │   ├── source_controls.cpp
 │   ├── protocol.h          SDR++ Server wire format
@@ -20,6 +23,8 @@ vrsdr-server/
 │   ├── sdrpp_client.cpp
 │   ├── receiver.h          IQ to audio, level, squelch
 │   ├── receiver.cpp
+│   ├── seeker.h            finds the next station of a band
+│   ├── seeker.cpp
 │   ├── audio_spectrum.h   audio to spectrum rows
 │   ├── audio_spectrum.cpp
 │   ├── rds.h               RDS of FM stations
@@ -31,28 +36,15 @@ vrsdr-server/
 │   ├── stream_server.cpp
 │   ├── wav_writer.h        WAV output
 │   └── wav_writer.cpp
-├── godot/
-│   ├── vrsdr_client.gd     link to the server from the Godot app
-│   ├── control_panel.gd    wires XR Tools knobs and buttons to the client
-│   ├── guarded_switch.gd   toggle switch under a flip-up cover
-│   ├── portable_radio.gd   makes the receiver and other items portable
-│   ├── data_cable.gd       cable from an item to the receiver
-│   ├── rds_screen.gd       front of the RDS decoder
-│   ├── front_handle.gd     handle gripped from the front only
-│   ├── waterfall.gd       screen with the spectrum of the sound
-│   ├── waterfall.gdshader its scrolling and colours
-│   ├── web_picture.gd      a screen showing a picture from the internet
-│   └── gif_reader.gd       GIF to Image, which Godot cannot do
 ├── tools/
 │   └── listen.py           the same link in a terminal
 └── tests/
     ├── test_receiver.cpp   audio, live changes and squelch
     ├── test_rds.cpp        RDS from bits, and through a simulated FM station
     ├── test_stream.cpp     spectrum rows and the app connection
+    ├── test_seeker.cpp     finding stations on simulated bands
     ├── test_controls.cpp   reading the radio's control list
-    ├── e2e_test.py         whole chain with a simulated radio
-    ├── godot_client_test.gd   receiving in headless Godot
-    └── godot_control_test.gd  every setting from headless Godot
+    └── e2e_test.py         whole chain with a simulated radio
 ```
 
 ## Files
@@ -62,27 +54,19 @@ vrsdr-server/
 | `src/main.cpp` | Options, session loop, Ctrl+C | `Options`, `parse`, `run`, `handleControl`, `OUTPUT_GAIN` |
 | `src/radio.*` | Current settings, commands, retuning, status JSON | `Radio`, `RadioConfig` |
 | `src/source_controls.*` | Parses SDR++'s control list, builds changes, assigns roles | `Control`, `parseControls`, `controlAction`, `ROLES` |
+| `src/net.*` | Everything about sockets that differs between Linux and Windows | `net::connectTo`, `listenOn`, `wait` |
 | `src/protocol.h` | SDR++ packet types, command ids, sample types | namespace `vrsdr::proto` |
 | `src/sdrpp_client.*` | TCP connection to SDR++, framing, commands, IQ decoding | `SdrppClient`, `Packet`, `decodeBaseband` |
 | `src/receiver.*` | Channel filter, demodulator, resampling, level, squelch | `Receiver`, `ReceiverSettings`, `Mode`, `modeInfo` |
+| `src/seeker.*` | Looks at a band window by window for the next station | `Seeker`, `bandAround`, `shapeOf` (thresholds), `AM_BANDS`, `SSB_BANDS` |
 | `src/audio_spectrum.*` | FFT of the sound (2048 points, 20 rows a second), stretched to 256 bins | `AudioSpectrum` |
 | `src/rds.*` | 57 kHz subcarrier to bits, bits to information | `RdsReceiver`, `RdsDecoder`, `RdsInfo`, `rdsTypeName` |
 | `src/spectrum.*` | Windowed FFT, dB, one byte per bin | `Spectrum` |
 | `src/stream_protocol.h` | Message types between server and app | namespace `vrsdr::stream` |
 | `src/stream_server.*` | Non-blocking TCP server for one app | `StreamServer` |
 | `src/wav_writer.*` | 16-bit mono WAV, header completed on close | `WavWriter` |
-| `godot/vrsdr_client.gd` | Connects, reconnects, plays audio, sends changes | `VRsdrClient` |
-| `godot/control_panel.gd` | Knob and button handlers, knobs follow the radio | `_on_tuning`, `_on_status`, `_steady`, `_show` (displays and level bar) |
-| `godot/guarded_switch.gd` | Cover, lever and lamp of an aircraft-style switch | `VRsdrSwitch`, `toggled`, `set_on` |
-| `godot/portable_radio.gd` | An item gripped at one part only; let go, glides to the nearest place | `VRsdrPortable`, `can_pick_up` |
-| `godot/data_cable.gd` | Finds a socket, draws the cable while it moves, says when it is plugged | `VRsdrDataCable`, `plugged`, `unplugged`, `_stretch` |
-| `godot/rds_screen.gd` | Power, brightness, lamps and texts of the RDS decoder; takes the client from the receiver its cable is in | `VRsdrRdsScreen`, `_toggle`, `_on_plugged`, `_show` |
-| `godot/front_handle.gd` | Refuses a hand that is not in front. `@tool`, because XR Tools' hinge connects to it in the editor | `VRsdrFrontHandle.can_pick_up` |
-| `godot/waterfall.gd`, `.gdshader` | One 256 x 192 picture whose rows are used in turns; only the shader knows which is the newest | `VRsdrWaterfall._on_row` |
-| `godot/web_picture.gd` | Downloads a picture hourly, keeps it on disk, decodes it in a thread | `VRsdrWebPicture`, `_download`, `_decode`, `_show` |
-| `godot/gif_reader.gd` | First picture of a GIF: LZW, interlacing, transparency | `VRsdrGif.read` |
 | `tools/listen.py` | Terminal client, also used by the end-to-end test | `read_message`, `parse_status`, `send_command`, `peak` |
-| `tests/e2e_test.py` | Fake `rtl_tcp` radio plus a real SDR++ Server | `FakeRadio`, `AppLink`, `check_streaming`, `check_controls`, `check_rds`, `check_source` (SDR++'s Network source is the second radio) |
+| `tests/e2e_test.py` | Fake `rtl_tcp` radio plus a real SDR++ Server | `FakeRadio`, `AppLink`, `check_streaming`, `check_controls`, `check_rds`, `check_seek`, `check_source` (SDR++'s Network source is the second radio) |
 
 The `vrsdr_core` library holds everything in `src/` except `main.cpp`, so tests can
 link it.
@@ -121,19 +105,26 @@ caught in `main`; a refused command is reported to the app.
   that needs the radio stopped: `Radio` sends stop, the change, start.
 - **Choice of SDR:** the role `source` is SDR++ Server's own selector. After the change the
   frequency is sent again, because the new source does not know it. If no packet comes for
-  5 s (`SdrppTimeout`), `Radio::giveUpSource` returns to the source before. In the app, the
-  source knob sends its choice when let go (`_on_source_released`) and, like every knob,
-  follows the status (`_show_source`), so it turns back by itself.
+  5 s (`SdrppTimeout`), `Radio::giveUpSource` returns to the source before. The app's
+  source knob follows the status, so it turns back by itself.
+- **Search** (`Radio::startSeek`): `Seeker` says where the radio must be, waits 0.3 s for IQ from
+  there, averages the spectrum (0.12 to 0.4 s) and takes the first channel that is above the
+  noise, stronger than its neighbours and not far below the strongest signal in view (an 8-bit
+  radio makes faint echoes of it). In AM it must also have a carrier. The sound is silent
+  meanwhile, and `station_hz` follows the search. Stopping it, a new mode or another SDR go back
+  to the station before; tuning by hand stays where it was tuned.
+- **Linux and Windows:** only `net.cpp` and, for Ctrl+C, `main.cpp` (`catchStop`) contain system
+  code. Windows does not end a wait on Ctrl+C, and does not guarantee a socket after a timed-out
+  read. So all sockets are non-blocking, and `SdrppClient::receive` waits in slices of 0.1 s.
+  `SO_REUSEADDR` is not used there: it would let two servers share a port. When the console
+  window is closed, `onConsoleEvent` waits until the WAV file is completed.
 - **Squelch:** measured on the filtered channel, applied to the audio. It closes after
   0.3 s more than 2 dB below the threshold.
 - **Dead links:** the server always sends audio, zeros when squelched, so the Godot client
   reconnects after `SILENCE_SECONDS` (6) without data. The server itself gives up on
   SDR++ Server after 5 s.
-- **Knobs:** `control_panel.gd` leaves a held knob alone and corrects it on release. It
-  makes a held handle `top_level`: as a child of the knob it turns, it would otherwise be
-  dragged along, and the knob would creep on in a still hand.
 
-## Stream between server and app (protocol version 4)
+## Stream between server and app (protocol version 5)
 
 TCP, little-endian. A message is `u32 type`, `u32 length` (payload only), payload.
 
@@ -150,7 +141,8 @@ TCP, little-endian. A message is `u32 type`, `u32 length` (payload only), payloa
 Status keys: `protocol`, `ack` (number of the last command handled), `audio_rate`,
 `station_hz`, `center_hz`, `span_hz`, `mode`, `bandwidth_hz`, `bandwidth_min_hz`,
 `bandwidth_max_hz`, `squelch_db` (null: off), `spectrum`, `fft_size`, `db_min`, `db_max`,
-`controls`.
+`controls`, `seeking` (looking for a station), `found_hz` (what the last search found; null once
+tuned elsewhere).
 
 RDS keys: `pi` (4 hex digits), `name`, `text`, `type`, `type_name`, `tp`, `ta`, `time`.
 
@@ -165,7 +157,7 @@ App to server, type 1, at most 4 KB of JSON:
 {"set": "control", "id": "rf_gain", "position": 0.5, "seq": 8}
 ```
 
-`set` is `frequency`, `mode`, `bandwidth`, `squelch`, `spectrum` or `control`. A control
+`set` is `frequency`, `mode`, `bandwidth`, `squelch`, `spectrum`, `seek` (true or false) or `control`. A control
 takes `value`, or `position` (0 to 1). `seq` is echoed back as `ack`.
 
 Bin `i` of `N` is at `center_hz + (i - N/2) * span_hz / N`. 0 dB is full scale.
@@ -257,10 +249,12 @@ gives the float value.
 | To change | Edit |
 |---|---|
 | Add a demodulation mode | `Mode`, `modeInfo`, `Receiver` constructor, `MODE_NAMES` in `radio.cpp`, `--mode` in `parse`, `control_panel.gd`, tests |
-| Add a setting the app can change | `Radio::apply` and `Radio::status`, a setter in `vrsdr_client.gd`, `SETTINGS` in `listen.py`, tests |
+| Add a setting the app can change | `Radio::apply` and `Radio::status`, a setter in the app's `vrsdr_client.gd`, `SETTINGS` in `listen.py`, tests |
 | Name a control of another radio | `ROLES` in `source_controls.cpp` |
 | Change the stream format | `stream_protocol.h`, `stream_server.cpp`, `vrsdr_client.gd`, `listen.py`, raise `VERSION` in all three |
+| Scan other bands, or tell stations from noise differently | `AM_BANDS`, `SSB_BANDS`, `shapeOf` in `seeker.cpp`, `test_seeker.cpp` |
 | Send a new SDR++ command | `proto::Command`, a method on `SdrppClient` |
 | Decode more of RDS | `RdsDecoder::group`, `RdsInfo`, `Radio::rds`, `test_rds.cpp` |
 | Recording level | `OUTPUT_GAIN` in `main.cpp` |
+| Something of the operating system | `net.cpp`; keep system headers out of every `.h` |
 | SDR++ version | `SDRPP_COMMIT` in `CMakeLists.txt`; rebuild SDR++ Server from the same commit |

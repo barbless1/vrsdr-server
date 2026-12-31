@@ -1,9 +1,4 @@
 // Spectrum rows from synthetic IQ, and StreamServer behaviour over real sockets.
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -11,9 +6,11 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "audio_spectrum.h"
+#include "net.h"
 #include "spectrum.h"
 #include "stream_server.h"
 
@@ -64,7 +61,7 @@ void testAudioSpectrum() {
         const double tone = top * 0.4;
         std::vector<float> audio(48000);
         for (size_t i = 0; i < audio.size(); i++) {
-            audio[i] = static_cast<float>(0.5 * std::sin(2 * M_PI * tone * i / 48000));
+            audio[i] = static_cast<float>(0.5 * std::sin(2 * PI * tone * i / 48000));
         }
         std::vector<uint8_t> last;
         int rows = 0;
@@ -121,28 +118,19 @@ void testSpectrum() {
     check(threw, "size that is not a power of two is refused", threw);
 }
 
-int connectTo(uint16_t port) {
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    timeval timeout{ 0, 200000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
-    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        check(false, "connect to the server", 0);
-    }
-    return fd;
+net::Socket connectTo(uint16_t port) {
+    return net::connectTo("127.0.0.1", port, 2000);
 }
 
 // Reads until the server has nothing more to send. closed reports end of stream.
-std::vector<uint8_t> readAll(StreamServer& server, int fd, bool& closed) {
+std::vector<uint8_t> readAll(StreamServer& server, net::Socket app, bool& closed) {
     std::vector<uint8_t> data;
     uint8_t buffer[65536];
     closed = false;
     for (int quiet = 0; quiet < 3;) {
         server.service();
-        const ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+        net::wait(app, net::Ready::READ, 200);
+        const ptrdiff_t n = net::receive(app, buffer, sizeof(buffer));
         if (n > 0) {
             data.insert(data.end(), buffer, buffer + n);
             quiet = 0;
@@ -158,9 +146,13 @@ std::vector<uint8_t> readAll(StreamServer& server, int fd, bool& closed) {
     return data;
 }
 
-void sendBytes(int fd, const std::string& bytes) {
-    send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-    usleep(20000);
+void sleepMs(int milliseconds) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+void sendBytes(net::Socket app, const std::string& bytes) {
+    net::send(app, bytes.data(), bytes.size());
+    sleepMs(20);
 }
 
 std::string frame(uint32_t type, const std::string& body) {
@@ -174,7 +166,7 @@ std::string frame(uint32_t type, const std::string& body) {
 void testCommands() {
     std::printf("-- commands from the app\n");
     StreamServer server("127.0.0.1", 0);
-    const int app = connectTo(server.port());
+    net::Socket app = connectTo(server.port());
     server.service();
 
     // Two commands, cut at awkward places.
@@ -192,7 +184,7 @@ void testCommands() {
     sendBytes(app, "GET / HTTP/1.1\r\n\r\n");
     server.service();
     check(!server.connected() && server.takeCommands().empty(), "a stranger is dropped", 0);
-    close(app);
+    net::close(app);
 }
 
 struct Counts {
@@ -228,7 +220,7 @@ void testServer() {
     check(server.port() != 0, "picks a free port", server.port());
     check(!server.service() && !server.connected(), "no app yet", 0);
 
-    const int first = connectTo(server.port());
+    net::Socket first = connectTo(server.port());
     check(server.service() && server.connected(), "notices a new app", 1);
 
     const std::string status(1000, 's');
@@ -258,19 +250,19 @@ void testServer() {
     check(counts.rds == 1, "RDS arrives although the app was behind", counts.rds);
     check(counts.audio > 0 && data.size() < 1000000, "old backlog stays small (bytes)",
           static_cast<double>(data.size()));
-    const int second = connectTo(server.port());
+    net::Socket second = connectTo(server.port());
     check(server.service(), "a second app is accepted", 1);
     readAll(server, first, closed);
     check(closed, "and the first one is disconnected", closed);
     server.sendStatus(status);
     check(parse(readAll(server, second, closed)).status == 1, "the new app gets data", 1);
 
-    close(second);
-    usleep(50000);
+    net::close(second);
+    sleepMs(50);
     server.service();
     check(!server.connected(), "notices that the app left", server.connected());
     server.sendAudio(samples.data(), samples.size()); // must be harmless
-    close(first);
+    net::close(first);
 
     bool threw = false;
     try {

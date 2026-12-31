@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <dsp/types.h>
+#include "net.h"
 #include "protocol.h"
 
 namespace vrsdr {
@@ -55,7 +56,8 @@ private:
                  bool newPacket = false);
     void close();
 
-    int fd = -1;
+    net::Socket socket = net::NONE;
+    int timeoutMs;
 };
 
 // Converts a BASEBAND payload (8-byte sample header + interleaved IQ) to floats,

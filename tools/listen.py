@@ -7,6 +7,7 @@
 
     --send frequency=9700000 --send mode=usb --send squelch=-60 --send squelch=off
     --send spectrum=off --send rf_gain=30 --send agc=on --send bandwidth=6000
+    --send seek=on    (tunes to the next station up the band)
 """
 import argparse
 import json
@@ -15,11 +16,11 @@ import struct
 import sys
 import time
 
-VERSION = 4
+VERSION = 5
 MSG_STATUS, MSG_AUDIO, MSG_SPECTRUM, MSG_LEVEL, MSG_ERROR, MSG_RDS = 1, 2, 3, 4, 5, 6
 MSG_AUDIO_SPECTRUM = 7
 MSG_COMMAND = 1
-SETTINGS = ("frequency", "mode", "bandwidth", "squelch", "spectrum")
+SETTINGS = ("frequency", "mode", "bandwidth", "squelch", "spectrum", "seek")
 
 
 def read_exact(sock, size):

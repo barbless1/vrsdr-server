@@ -1,7 +1,11 @@
 # VRsdr
 
 A VR radio shack for Meta Quest 2: listen to radio and walk through the spectrum.
-This repository is `vrsdr-server`, the receiving half, plus the Godot scripts that talk to it.
+This repository is `vrsdr-server`, the receiving half, and nothing else: the owner moved the
+Godot scripts and their tests out of it (2026-12-31). They live in `~/VRsdr` on the Arch PC
+(`test_godot/` the project, `tests/`, `receiver_source/` the models; see its `README.md`),
+a Git repository of its own since 2026-12-31. There too, the owner commits and pushes. If it
+has uncommitted changes, copy the project before changing it.
 Read `INDEX.md` (code map, protocol) and `README.md` (install, run) before changing code.
 
 ## Setup of the machines
@@ -29,9 +33,12 @@ Read `INDEX.md` (code map, protocol) and `README.md` (install, run) before chang
     cmake -S . -B build && cmake --build build -j
     ctest --test-dir build --output-on-failure
 
-- `end_to_end` exists only if `sdrpp` and `python3` are found when CMake configures;
-  its Godot steps need `godot` or `godot4` on the PATH. If a test or step was skipped, say
-  so instead of reporting that everything passed.
+- `end_to_end` exists only if `sdrpp` and `python3` are found when CMake configures. If a
+  test or step was skipped, say so instead of reporting that everything passed.
+- Windows is supported too (MSYS2 UCRT64, README "Windows"): keep system calls in `net.cpp`
+  and `main.cpp`. `end_to_end` runs on Linux only, but takes any program: a script that
+  starts the `.exe` in Wine works for vrsdr-server and for `--sdrpp`.
+- The app: `python3 ~/VRsdr/tests/run_tests.py --godot PATH` (needs the built server).
 - Manual check: `tools/listen.py` (README, "Check the stream without the app").
 
 ## How to work
@@ -45,20 +52,21 @@ Read `INDEX.md` (code map, protocol) and `README.md` (install, run) before chang
   one `Image` and one `ImageTexture` updated in place, never recreated per frame.
 - Sending to the app must never block the receive loop.
 - The owner commits and pushes: never do either, only change the files.
-- Update `README.md` and `INDEX.md` with every change.
+- Update `README.md` and `INDEX.md` with every change, and `~/VRsdr/README.md` for the app.
 - A change to the message format raises the protocol version on both sides.
 - Finish a step with: what now works, the commands to verify it, pass criteria, real traps.
 
 ## State at version 0.3.0
 
 Works: AM, USB, LSB, FM (mono, added after 0.3.0); RDS (after 0.3.0); tuning; bandwidth; squelch and level; LNA gain, IF gain, IF AGC and
-sample rate; spectrum on/off; WAV recording; `godot/vrsdr_client.gd` and
-`godot/control_panel.gd` (XR Tools knobs and buttons).
+sample rate; spectrum on/off; WAV recording; search for the next station (after 0.3.0);
+Windows (after 0.3.0: all tests passed under Wine 2026-12-31 with the official Windows SDR++; never
+tried on real Windows).
 
 The owner has heard the radio in Godot and turned the tuning knob by hand in VR, streamed
 from the Arch PC to the headset (WiVRn): the frequency follows the knob, and a knob held still stays put.
 The tests use a simulated radio and headless
-Godot; `control_panel.gd` has no test in this repository (it needs XR Tools). Not yet
+Godot; `control_panel.gd` has no test. Not yet
 verified: radio controls on the RSP1, and on the HackRF anything but `rf_gain` (heard to
 work 2026-12-30; its amp, "Amp Enabled", overloads on strong FM stations), the app running on the Quest
 itself, and the server on Fedora. `vrsdr_client.gd` creates new arrays for incoming audio; its cost on the Quest
@@ -87,6 +95,13 @@ VR and finds it natural. New and only tested with simulated hands and radios: th
 - The audio screen, `audio_screen/audio_screen.tscn` (`waterfall.gd`), stands in the middle of
   the upper board: waterfall of the sound, FFT on the server. Not yet seen in the headset.
   Model: `make_audio_screen.py`.
+- The scanner, `scanner/scanner.tscn` (`scanner_box.gd`), stands right of the receiver, its cable
+  in the right-hand DATA socket. SCAN listens 3 s to each station found and goes on; STOP says
+  "x stations found"; then UP and DOWN go through them; CLEAR forgets them. The server searches
+  (`Seeker`). Tested with simulated bands and a simulated finger only: not yet in the headset,
+  nor on a real aerial, where the thresholds (`shapeOf`) may need adjusting. The memory is lost
+  when the app closes. Model: `make_scanner.py`.
+- Two items never share a place (`clearance` in `portable_radio.gd`).
 - **Next (asked for 2026-12-31): the spectrum room**, a big room with a curved radio spectrum
   around the player, the other part of the shack. The server computes; `waterfall.gdshader`
   (rows used in turns, one texture updated in place) is meant to be reused.

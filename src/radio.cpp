@@ -16,6 +16,7 @@ namespace {
 
 constexpr double USABLE_SPAN = 0.45; // of the sample rate, each side of the centre
 constexpr auto REPLY_TIMEOUT = std::chrono::seconds(2);
+constexpr double LANDING_SECONDS = 0.2;
 constexpr const char* MODE_NAMES[] = { "am", "usb", "lsb", "fm" }; // in Mode's order
 
 // Where the channel lies around the station, in bandwidths: its centre.
@@ -133,6 +134,38 @@ void Radio::tune(double hz) {
     }
 }
 
+void Radio::startSeek() {
+    if (seeker) { return; }
+    seekFromHz = stationHz;
+    foundHz.reset();
+    receiver->resetRds();
+    seeker = std::make_unique<Seeker>(receiver->settings().mode, stationHz, sampleRate);
+    followSeeker();
+}
+
+void Radio::followSeeker() {
+    stationHz = seeker->at();
+    centerHz = seeker->center();
+    sdr.setFrequency(centerHz);
+    changed = true;
+}
+
+void Radio::stopSeek() {
+    if (!seeker) { return; }
+    seeker.reset();
+    land(seekFromHz);
+}
+
+void Radio::land(double hz) {
+    const ReceiverSettings now = receiver->settings();
+    stationHz = hz;
+    centerHz = hz - defaultOffset(now.bandwidth, now.mode);
+    sdr.setFrequency(centerHz);
+    rebuild(now.mode, now.bandwidth); // nothing is left of the station before
+    landing = static_cast<size_t>(LANDING_SECONDS * sampleRate);
+    changed = true;
+}
+
 std::string Radio::apply(const std::string& text) {
     const json message = json::parse(text, nullptr, false);
     if (!message.is_object() || !message.contains("set") || !message["set"].is_string()) {
@@ -149,6 +182,8 @@ std::string Radio::apply(const std::string& text) {
         if (what == "frequency") {
             const double hz = numberFrom(value, "frequency");
             checkStation(hz);
+            seeker.reset(); // tuned by hand: that is where it stays
+            foundHz.reset();
             tune(hz);
         }
         else if (what == "mode") {
@@ -157,6 +192,8 @@ std::string Radio::apply(const std::string& text) {
                 throw std::invalid_argument("mode must be am, usb, lsb or fm");
             }
             const Mode mode = static_cast<Mode>(name - std::begin(MODE_NAMES));
+            stopSeek();
+            foundHz.reset();
             if (mode != receiver->settings().mode) {
                 if (sampleRate < modeInfo(mode).ifSampleRate) { // before retuning anything
                     throw std::invalid_argument("The radio's sample rate is too low for " +
@@ -171,6 +208,7 @@ std::string Radio::apply(const std::string& text) {
             const Mode mode = receiver->settings().mode;
             const ModeInfo info = modeInfo(mode);
             const double next = hz > 0 ? hz : info.defaultBandwidth;
+            stopSeek();
             if (next < info.minBandwidth || next > info.maxBandwidth) { // before retuning
                 throw std::invalid_argument("Bandwidth is out of range for this mode");
             }
@@ -196,6 +234,11 @@ std::string Radio::apply(const std::string& text) {
         else if (what == "spectrum") {
             if (!value.is_boolean()) { throw std::invalid_argument("spectrum needs true or false"); }
             spectrumOn = value.get<bool>();
+        }
+        else if (what == "seek") {
+            if (!value.is_boolean()) { throw std::invalid_argument("seek needs true or false"); }
+            if (value.get<bool>()) { startSeek(); }
+            else { stopSeek(); }
         }
         else if (what == "control") {
             if (!message.contains("id") || !message["id"].is_string()) {
@@ -237,6 +280,7 @@ void Radio::setControl(const std::string& key, const double* value, const double
     }
     if (next == control.value) { return; }
     const bool restart = !control.enabled;
+    if (restart || control.role == "source") { stopSeek(); }
     const std::vector<uint8_t> action = controlAction(control, next);
     const double before = control.value;
     control.value = next; // until the new widget list arrives
@@ -275,6 +319,10 @@ void Radio::sampleRateChanged(double rate) {
     }
     sampleRate = rate;
     changed = true;
+    if (seeker) {
+        seeker.reset();
+        stationHz = seekFromHz;
+    }
     // A narrower spectrum may not hold a wide FM channel, or FM at all.
     Mode mode = receiver->settings().mode;
     double bandwidth = receiver->settings().bandwidth;
@@ -302,10 +350,35 @@ void Radio::widgetListReceived(const uint8_t* data, size_t size) {
 
 void Radio::process(const dsp::complex_t* iq, size_t count, std::vector<float>& audio) {
     if (previousSource && !waiting()) { previousSource.reset(); } // the new SDR works
-    receiver->process(iq, count, audio);
+    if (seeker) {
+        const Seeker::State state = seeker->process(iq, count);
+        if (state == Seeker::State::MOVED) { followSeeker(); }
+        else if (state == Seeker::State::FOUND) {
+            const double hz = seeker->at();
+            seeker.reset();
+            land(hz);
+            foundHz = hz;
+        }
+        silence(count, audio);
+        return;
+    }
+    const size_t skipped = std::min(count, landing);
+    landing -= skipped;
+    silence(skipped, audio);
+    receiver->process(iq + skipped, count - skipped, audio);
+}
+
+// The app and a recording expect sound without a break.
+void Radio::silence(size_t count, std::vector<float>& audio) {
+    if (count == 0) { return; }
+    silent += count * Receiver::AUDIO_RATE / sampleRate;
+    const size_t whole = static_cast<size_t>(silent);
+    silent -= static_cast<double>(whole);
+    audio.insert(audio.end(), whole, 0.0f);
 }
 
 void Radio::appConnected() {
+    stopSeek();
     spectrumOn = true;
     acknowledged = 0;
     queued.clear();
@@ -375,6 +448,8 @@ std::string Radio::status() const {
         { "bandwidth_max_hz", info.maxBandwidth },
         { "squelch_db", squelch ? json(*squelch) : json(nullptr) },
         { "spectrum", spectrumOn },
+        { "seeking", seeker != nullptr },
+        { "found_hz", foundHz ? json(*foundHz) : json(nullptr) },
         { "fft_size", config.fftSize },
         { "db_min", Spectrum::DB_MIN },
         { "db_max", Spectrum::DB_MAX },

@@ -11,6 +11,13 @@
 #include <string>
 #include <vector>
 #include <json.hpp>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "audio_spectrum.h"
 #include "radio.h"
@@ -24,9 +31,34 @@ using namespace vrsdr;
 
 volatile std::sig_atomic_t stopRequested = 0;
 
+#ifdef _WIN32
+volatile std::sig_atomic_t finished = 0;
+
+// Runs in a thread of its own. Once it returns, Windows ends the program if its window is
+// being closed: wait until the radio is stopped and the recording completed.
+BOOL WINAPI onConsoleEvent(DWORD event) {
+    stopRequested = 1;
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) {
+        for (int i = 0; i < 40 && !finished; i++) { Sleep(100); } // Windows allows 5 s
+    }
+    return TRUE;
+}
+
+void catchStop() {
+    SetConsoleCtrlHandler(onConsoleEvent, TRUE);
+}
+#else
 void onSignal(int) {
     stopRequested = 1;
 }
+
+void catchStop() {
+    struct sigaction action {}; // no SA_RESTART: a wait ends at once
+    action.sa_handler = onSignal;
+    sigaction(SIGINT, &action, nullptr);
+    sigaction(SIGTERM, &action, nullptr);
+}
+#endif
 
 constexpr float OUTPUT_GAIN = 0.5f; // headroom above the demodulator's AGC level
 constexpr int LEVELS_PER_SECOND = 10; // signal level messages to the app
@@ -216,6 +248,7 @@ int run(const Options& o) {
             }
             else if (appConnected && !server->connected()) {
                 std::printf("App disconnected\n");
+                radio.stopSeek();
             }
             appConnected = server->connected();
 
@@ -296,13 +329,14 @@ int run(const Options& o) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0); // messages appear at once, even in a log
+    // Messages appear at once, even in a log. Windows has no line buffering.
+#ifdef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#else
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+#endif
 
-    // No SA_RESTART: Ctrl+C must interrupt a blocking recv().
-    struct sigaction action {};
-    action.sa_handler = onSignal;
-    sigaction(SIGINT, &action, nullptr);
-    sigaction(SIGTERM, &action, nullptr);
+    catchStop();
 
     Options options;
     try {
@@ -313,11 +347,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    int result = 1;
     try {
-        return run(options);
+        result = run(options);
     }
     catch (const std::exception& e) {
         std::fprintf(stderr, "Error: %s\n", e.what());
-        return 1;
     }
+#ifdef _WIN32
+    finished = 1;
+#endif
+    return result;
 }

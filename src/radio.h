@@ -10,6 +10,7 @@
 #include <vector>
 #include "receiver.h"
 #include "sdrpp_client.h"
+#include "seeker.h"
 #include "source_controls.h"
 #include "spectrum.h"
 
@@ -49,6 +50,9 @@ public:
     // Call when the radio stays silent. If it was chosen a moment ago, goes back to
     // the one before and returns why; otherwise returns "".
     std::string giveUpSource();
+
+    // Ends a search for the next station and goes back to the one before it.
+    void stopSeek();
 
     // Demodulates IQ, appending audio; calls onRow for spectrum rows.
     void process(const dsp::complex_t* iq, size_t count, std::vector<float>& audio);
@@ -92,6 +96,10 @@ private:
     void keepInSpectrum(double bandwidth, Mode mode);
     void rebuild(Mode mode, double bandwidth);
     void tune(double hz);
+    void startSeek();
+    void followSeeker();
+    void land(double hz); // on a station, wherever the radio is
+    void silence(size_t count, std::vector<float>& audio);
     void setControl(const std::string& key, const double* value, const double* position);
 
     SdrppClient& sdr;
@@ -110,6 +118,11 @@ private:
     std::vector<Control> controls;
     std::optional<double> previousSource; // until the newly chosen SDR delivers IQ
     std::deque<std::string> queued;
+    std::unique_ptr<Seeker> seeker;   // while looking for the next station
+    double seekFromHz = 0;            // the station before
+    std::optional<double> foundHz;    // by the last search, until tuned elsewhere
+    size_t landing = 0;               // IQ samples to skip: still from another frequency
+    double silent = 0;                // audio samples owed
     int listsExpected = 0;
     std::chrono::steady_clock::time_point askedAt;
 };

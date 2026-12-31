@@ -1,4 +1,4 @@
-// Between vrsdr-server and the app (protocol version 4), little-endian.
+// Between vrsdr-server and the app (protocol version 5), little-endian.
 // Message: u32 type, u32 length (payload only), payload.
 #pragma once
 #include <cstddef>
@@ -7,7 +7,7 @@
 namespace vrsdr::stream {
 
 constexpr uint16_t DEFAULT_PORT = 5260;
-constexpr uint32_t VERSION = 4;
+constexpr uint32_t VERSION = 5;
 constexpr size_t HEADER_SIZE = 8;
 constexpr size_t MAX_COMMAND = 4096; // largest message the app may send
 
