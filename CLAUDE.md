@@ -4,7 +4,7 @@ A VR radio shack for Meta Quest 2: listen to radio and walk through the spectrum
 This repository is `vrsdr-server`, the receiving half, and nothing else: the owner moved the
 Godot scripts and their tests out of it (2026-12-31). They live in `~/VRsdr` on the Arch PC
 (`test_godot/` the project, `tests/`, `receiver_source/` the models; see its `README.md`),
-a Git repository of its own since 2026-12-31. There too, the owner commits and pushes. If it
+a Git repository of its own since 2026-12-31 (`barbless1/vrsdr-game` on GitHub). There too, the owner commits and pushes. If it
 has uncommitted changes, copy the project before changing it.
 Read `INDEX.md` (code map, protocol) and `README.md` (install, run) before changing code.
 

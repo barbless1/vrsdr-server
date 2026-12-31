@@ -1,7 +1,8 @@
 # Codebase index
 
 Version 0.3.0. Update this file and the README with every change.
-The Godot app is not here: `~/VRsdr` on the Arch PC, with its own README and tests.
+The Godot app is not here: it is [vrsdr-game](https://github.com/barbless1/vrsdr-game), with its own
+README and tests.
 
 ```
 vrsdr-server/

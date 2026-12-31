@@ -4,8 +4,11 @@ The receiving half of **VRsdr**, a VR radio shack for the Meta Quest 2. It runs 
 computer the radio (SDR) is plugged into, does all the signal processing, and sends the
 headset only sound and a picture of the spectrum.
 
+The other half, the game itself, is **[vrsdr-game](https://github.com/barbless1/vrsdr-game)**, made with Godot. Below, "the app"
+means that game.
+
 ```
-SDR -> SDR++ Server -> (port 5259) -> vrsdr-server -> (Wi-Fi, port 5260) -> Godot app
+SDR -> SDR++ Server -> (port 5259) -> vrsdr-server -> (Wi-Fi, port 5260) -> vrsdr-game
                                                    -> WAV file
 ```
 
@@ -28,7 +31,8 @@ python3 tools/listen.py | aplay -f S16_LE -r 48000 -c 1          # terminal 3
 On Windows, follow [Windows](#windows) instead.
 
 Replace 98000000 with an FM station near you, in **Hz** (98.0 MHz is 98000000). You should
-hear it. If you do, stop terminal 3 with Ctrl+C and run the Godot app instead.
+hear it. If you do, stop terminal 3 with Ctrl+C and run
+[vrsdr-game](https://github.com/barbless1/vrsdr-game) instead.
 
 Three things that are easy to get wrong:
 
@@ -332,8 +336,8 @@ ctest --test-dir build --output-on-failure
 | `end_to_end` | (Linux only) The whole chain with a simulated radio: every command, reconnection, errors |
 
 `end_to_end` needs `sdrpp` and Python 3 when CMake configures, no hardware, and does not
-touch your SDR++ settings. The Godot scripts and their tests are in the app's own folder, not
-in this repository.
+touch your SDR++ settings. The Godot scripts and their tests are in
+[vrsdr-game](https://github.com/barbless1/vrsdr-game).
 
 ## Troubleshooting
 
@@ -357,7 +361,7 @@ in this repository.
 | `RSP1 does not answer` on the receiver | Is it plugged in (and the `sdrplay` service active)? |
 | `RSP1 is not in SDR++` on the receiver | That SDR++ was built without its module (`sdrpp-git` on Arch has no SDRplay) |
 | `This vrsdr-server cannot choose` on the receiver | Rebuild and restart vrsdr-server |
-| `needs vrsdr-server protocol 5` in Godot | Rebuild and restart the server; the app must be as recent as the server |
+| `needs vrsdr-server protocol 5` in Godot | Update both this repository and [vrsdr-game](https://github.com/barbless1/vrsdr-game), then rebuild and restart the server |
 | `is set by the AGC` | Turn the AGC off before changing that gain |
 | Sound but no RDS | Turn `rf_gain` up (HackRF: 32) with `amp` off, and use the default bandwidth. A station that is noisy even then is too weak; not every station sends RDS |
 | `sample rate is too low for fm` | Choose at least 250 kS/s |
@@ -381,7 +385,7 @@ and change settings. Only use them on a network you trust.
 2. Stream audio and spectrum, with a Godot client script (done, 0.2.0)
 3. Control from the app (done, 0.3.0); FM, RDS and the choice of SDR (done, not yet released)
 4. Spectrum zoom for the big screen
-5. The Quest app, built with Godot (separate project)
+5. The Quest app: [vrsdr-game](https://github.com/barbless1/vrsdr-game)
 
 ## Licence
 
