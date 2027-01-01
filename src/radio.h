@@ -1,5 +1,6 @@
 // The state of the radio and receiver, and the app's commands that change it.
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -7,12 +8,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include "receiver.h"
 #include "sdrpp_client.h"
+#include "signal_finder.h"
 #include "seeker.h"
 #include "source_controls.h"
-#include "spectrum.h"
+#include "spectrum_view.h"
 
 namespace vrsdr {
 
@@ -21,7 +24,7 @@ struct RadioConfig {
     Mode mode = Mode::AM;
     double bandwidth = 0;          // 0: mode default
     std::optional<double> offset;  // radio tuned this far below the station
-    size_t fftSize = 2048;
+    size_t fftSize = 4096;         // points in a spectrum row
     double fps = 20;
 };
 
@@ -54,18 +57,25 @@ public:
     // Ends a search for the next station and goes back to the one before it.
     void stopSeek();
 
-    // Demodulates IQ, appending audio; calls onRow for spectrum rows.
+    // Demodulates IQ, appending audio.
     void process(const dsp::complex_t* iq, size_t count, std::vector<float>& audio);
+    // Calls onRow(lowHz, highHz, levels) for every spectrum row.
     template <typename OnRow>
     void spectrumRows(const dsp::complex_t* iq, size_t count, OnRow&& onRow) {
-        if (spectrumOn) { spectrum->process(iq, count, onRow); }
+        const size_t skipped = std::min(count, settling);
+        settling -= skipped;
+        if (!spectrumOn || skipped == count) { return; }
+        spectrum->process(iq + skipped, count - skipped, [&](const std::vector<uint8_t>& levels) {
+            onRow(spectrum->lowHz(), spectrum->highHz(), levels);
+            if (finder.add(spectrum->power())) { findSignals(); }
+        });
     }
 
     float levelDb() const { return receiver->levelDb(); }
     double audioTopHz() const { return receiver->audioTopHz(); }
     bool squelchOpen() const { return receiver->squelchOpen(); }
 
-    // A newly connected app gets the spectrum until it says otherwise.
+    // A newly connected app gets the whole spectrum until it says otherwise.
     void appConnected();
 
     // Everything the app can change, as JSON.
@@ -77,6 +87,11 @@ public:
     std::string rds() const;
     // True once after rds() changed.
     bool takeRdsChanged();
+
+    // True twice a second while the spectrum is on: what signals() says is new.
+    bool takeSignals();
+    // Where the signals in the rows are, and the level of the noise, as JSON.
+    const std::string& signals() const { return signalsJson; }
 
     double station() const { return stationHz; }
     double center() const { return centerHz; }
@@ -95,6 +110,12 @@ private:
     bool fits(double offset, double bandwidth, Mode mode) const;
     void keepInSpectrum(double bandwidth, Mode mode);
     void rebuild(Mode mode, double bandwidth);
+    void tuneRadio(double hz);
+    void aimSpectrum();
+    double bestCenter(double bandwidth, Mode mode) const;
+    double missing(double center) const;
+    void coverView();
+    void findSignals();
     void tune(double hz);
     void startSeek();
     void followSeeker();
@@ -114,7 +135,12 @@ private:
     std::unique_ptr<Receiver> receiver;
     RdsInfo rdsReported;
     double rdsStationHz = 0; // where the RDS decoder started
-    std::unique_ptr<Spectrum> spectrum;
+    std::unique_ptr<SpectrumView> spectrum;
+    std::optional<std::pair<double, double>> view; // Hz; none: all that is received
+    size_t settling = 0; // IQ samples the spectrum skips: still from another frequency
+    SignalFinder finder;
+    std::string signalsJson;
+    bool signalsNew = false;
     std::vector<Control> controls;
     std::optional<double> previousSource; // until the newly chosen SDR delivers IQ
     std::deque<std::string> queued;

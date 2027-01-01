@@ -24,8 +24,8 @@ import wave
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(SOURCE, "tools"))
-from listen import (MSG_AUDIO, MSG_AUDIO_SPECTRUM, MSG_ERROR, MSG_LEVEL, MSG_RDS, MSG_SPECTRUM,  # noqa: E402
-                    MSG_STATUS, parse_status, peak, read_message, send_command)
+from listen import (MSG_AUDIO, MSG_AUDIO_SPECTRUM, MSG_ERROR, MSG_LEVEL, MSG_RDS, MSG_SIGNALS, MSG_SPECTRUM,  # noqa: E402
+                    MSG_STATUS, parse_status, peak, read_message, send_command, spectrum_row)
 
 IQ_RATE = 2_048_000
 RDS_RATE = 250_000            # the FM station sends RDS at this sample rate
@@ -35,7 +35,7 @@ STATION = 7_200_000          # Hz, AM
 FM_STATION = 98_000_000      # Hz, with the same tone at 50 kHz deviation
 TONE = 1000                  # Hz, AM modulation of the station
 AUDIO_RATE = 48_000
-FFT_SIZE = 2048
+FFT_SIZE = 4096
 BIN_HZ = IQ_RATE / FFT_SIZE
 
 
@@ -296,6 +296,7 @@ class AppLink:
         self.rds = None
         self.sound = None  # (highest frequency, row) of the audio spectrum
         self.sound_rows = 0
+        self.signals = None
 
     def read(self):
         kind, payload = read_message(self.sock)
@@ -306,6 +307,8 @@ class AppLink:
         elif kind == MSG_AUDIO_SPECTRUM:
             self.sound = (struct.unpack_from("<f", payload)[0], payload[4:])
             self.sound_rows += 1
+        elif kind == MSG_SIGNALS:
+            self.signals = json.loads(payload)
         elif kind == MSG_ERROR:
             self.errors.append(json.loads(payload)["error"])
         return kind, payload
@@ -638,7 +641,8 @@ def check_streaming(start_server, root):
     expected = {
         "audio_rate": AUDIO_RATE, "fft_size": FFT_SIZE, "station_hz": STATION,
         "center_hz": STATION - 100_000, "span_hz": IQ_RATE, "bandwidth_hz": 10_000,
-        "db_min": -140, "db_max": 0, "mode": "am", "squelch_db": None, "spectrum": True}
+        "db_min": -140, "db_max": 0, "mode": "am", "squelch_db": None, "spectrum": True,
+        "view_hz": None}
     assert {key: status[key] for key in expected} == expected, status
     audio, rows, received = bytearray(), [], 0
     while len(audio) < 3 * AUDIO_RATE * 2:
@@ -647,7 +651,9 @@ def check_streaming(start_server, root):
         if kind == MSG_AUDIO:
             audio += payload
         elif kind == MSG_SPECTRUM:
-            assert len(payload) == FFT_SIZE, "spectrum size"
+            low, high, levels = spectrum_row(payload)
+            assert len(levels) == FFT_SIZE, "spectrum size"
+            assert (low, high) == (STATION - 100_000 - IQ_RATE / 2, STATION - 100_000 + IQ_RATE / 2)
             rows.append(payload)
     seconds = len(audio) / 2 / AUDIO_RATE
     purity, _ = check_tone([v / 32768 for v in struct.unpack("<%dh" % (len(audio) // 2), audio)])
@@ -678,6 +684,86 @@ def check_streaming(start_server, root):
     stop(process)
     recorded = len(read_wav(wav)) / AUDIO_RATE
     assert recorded > elapsed - 2, f"the stream stalled: {recorded:.1f} s in {elapsed:.1f} s"
+
+
+def check_view(start_server):
+    print("12. look at a part of the spectrum")
+    process = start_server(port := free_port())
+    app = AppLink(port)
+    app.wait(lambda: app.status["controls"], "the radio's controls")
+
+    def level_at(row, hz):
+        low, high, levels = spectrum_row(row)
+        at = round((hz - low) / (high - low) * len(levels))
+        return max(levels[at - 2:at + 3]) / 255 * 140 - 140
+
+    # 50 kHz: the carrier and its two sidebands, 1 kHz away, stand apart.
+    window = [STATION - 25_000, STATION + 25_000]
+    assert app.send("view", window) == [] and app.status["view_hz"] == window, app.status
+    _, rows, _ = app.listen()
+    assert 18 <= len(rows) <= 22, f"{len(rows)} rows in a second"
+    low, high, levels = spectrum_row(rows[-1])
+    assert ([low, high], len(levels)) == (window, FFT_SIZE), (low, high, len(levels))
+    assert abs(peak(app.status, rows[-1])[0] - STATION) <= 50_000 / FFT_SIZE
+    carrier = level_at(rows[-1], STATION)
+    for side in (STATION - TONE, STATION + TONE):
+        assert carrier - 15 < level_at(rows[-1], side) < carrier, "sidebands"
+        assert level_at(rows[-1], (side + STATION) / 2) < carrier - 30, "a gap between them"
+
+    # The same as a list: the carrier, at its exact frequency, far above the noise.
+    assert app.signals["hz"] == [STATION], app.signals
+    assert app.signals["noise_db"] < -70 and abs(app.signals["top_db"] - carrier) < 2, app.signals
+
+    # The radio goes where it receives most of the window, the station at its edge or not, and
+    # stays where it is if that is good enough.
+    received = app.status["span_hz"]
+    for low, high, center in ((STATION - 1_000_000, STATION + 900_000, STATION - 100_000),
+                              (STATION - 100_000, STATION + 1_800_000, STATION + received * 0.4 - 5_000)):
+        assert app.send("view", [low, high]) == []
+        assert abs(app.status["center_hz"] - center) < 1, app.status
+        samples, rows, _ = app.listen()
+        assert share(samples, TONE) > 0.95, "the station is still heard"
+        assert abs(peak(app.status, rows[-1])[0] - STATION) <= 1.5 * (high - low) / FFT_SIZE
+        assert app.signals["hz"] == [STATION], app.signals
+    # A station beyond the window's end must be received too; back again, so is the window.
+    assert app.send("frequency", STATION + 2_500_000) == []
+    assert abs(app.status["center_hz"] - app.status["station_hz"]) < received * 0.41
+    assert app.send("frequency", STATION + 800_000) == []
+    assert app.status["center_hz"] - received / 2 < STATION - 80_000, app.status
+    assert app.send("frequency", STATION) == []
+    assert app.send("view", window) == []
+
+    # Tuning far away moves the radio, not the window: nothing is received there now.
+    assert app.send("frequency", 9_500_000) == []
+    _, rows, _ = app.listen()
+    assert rows and not any(spectrum_row(rows[-1])[2]), "levels where the radio does not listen"
+    assert app.send("frequency", STATION) == []
+    assert abs(peak(app.status, app.listen()[1][-1])[0] - STATION) <= 50_000 / FFT_SIZE
+
+    # Rows never carry signals of the frequency before: each strong one is the station.
+    assert app.send("view", [6_000_000, 11_000_000]) == []
+    app.listen(0.2)
+    for hz in (9_500_000, STATION, 9_500_000, STATION):
+        app.post("frequency", hz)
+        for row in app.listen(0.6, settle=0)[1]:
+            hz, level = peak(app.status, row)
+            assert level < -40 or abs(hz - STATION) < 5_000, f"a ghost at {hz:.0f} Hz, {level:.0f} dB"
+    assert app.answered() == []
+
+    for wrong in ([1, 2, 3], [STATION, STATION + 100], [STATION + 50_000, STATION], ["a", "b"], 5):
+        assert app.send("view", wrong), f"view {wrong} was accepted"
+    assert app.status["view_hz"] == [6_000_000, 11_000_000], app.status
+    assert app.send("view", None) == [] and app.status["view_hz"] is None
+    low, high, _ = spectrum_row(app.listen()[1][-1])
+    assert (low, high) == (app.status["center_hz"] - IQ_RATE / 2, app.status["center_hz"] + IQ_RATE / 2)
+
+    # The next app starts with everything.
+    assert app.send("view", window) == []
+    app.sock.close()
+    app = AppLink(port)
+    assert app.status["view_hz"] is None, app.status
+    app.sock.close()
+    stop(process)
 
 
 def check_seek(start_server):
@@ -816,6 +902,7 @@ def main():
                 check_rds(start_server)
                 check_source(start_server, network_port)
                 check_seek(start_server)
+                check_view(start_server)
 
                 listen_port = free_port()
                 result = run("--listen", str(listen_port), "--seconds", "1")

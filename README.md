@@ -53,7 +53,7 @@ Three things that are easy to get wrong:
 | Windows 10 and 11, 64-bit | All tests pass under Wine; not yet tried on real Windows, nor with a radio there |
 | Search for the next station, for the scanner in the app | Works with simulated radios; not yet tried on a real one |
 | Record to a 48 kHz mono WAV file | Works |
-| Spectrum zoom | Not started |
+| Spectrum for the big screen: any part of it, from 10 kHz wide, always with 4096 points, and where the signals in it are | Works with simulated radios, also in the app; not yet tried with a real one nor in the headset |
 | Choose the SDR from the app | Works with simulated radios; not yet tried with an RSP1 |
 
 The automated tests use a real SDR++ Server with a simulated radio. The owner has also heard the radio and turned the tuning knob in VR, streamed from
@@ -247,7 +247,7 @@ sdrpp --server --addr 127.0.0.1      # only this computer can connect
 | `--bind ADDR` | Address to listen on for the app | `0.0.0.0` (every interface) |
 | `--out FILE` | WAV file to write; the server stops when it is full, after about 12 hours | `vrsdr.wav`; with `--listen`, none |
 | `--seconds S` | Stop after this much audio | until Ctrl+C |
-| `--fft-size N` | Spectrum bins, a power of two from 256 to 8192 | `2048` |
+| `--fft-size N` | Points in a spectrum row, a power of two from 256 to 8192 | `4096` |
 | `--fps R` | Spectrum rows per second, 1 to 60 | `20` |
 | `--offset HZ` | How far below the station the radio is tuned | 100000, less at low sample rates and below 110 kHz |
 | `--host HOST` | SDR++ Server address | `127.0.0.1` |
@@ -283,6 +283,26 @@ Once round the FM band takes about 4 s at 4 MS/s, twice that at 2 MS/s, and 45 s
 Too many false stations, or too few? Adjust the gains first. The thresholds are in `shapeOf`
 in `src/seeker.cpp`.
 
+### The spectrum for the big screen
+
+The app says which part of the spectrum it wants to see, from 10 kHz to everything the radio
+receives and beyond. The server always sends 4096 points for it, 20 times a second, so a narrower
+part shows finer detail: 50 kHz has a point every 12 Hz. Places the radio does not receive are 0.
+
+- **Where the radio is tuned:** where it receives as much of that part as it can, with the station
+  safely inside. When nobody looks at the spectrum, 100 kHz below the station as always.
+- **The line in the middle:** most radios show a strong signal of their own at the exact centre (a
+  HackRF: 37 dB above the noise). The server takes it out of the picture.
+- **Signals:** twice a second the server says where the signals are, for the mode in use, and how
+  strong the noise is. The app's orb snaps to them, and its colours follow the noise.
+- **Detail:** the screen in the app is 300 degrees wide, and a Quest 2 shows roughly 15 to 20
+  pixels per degree. So 4096 points is about one per pixel; more would not be seen.
+- **Wi-Fi:** sound and spectrum together take about 1.5 Mbit/s, half of it the sound. On a slow
+  link, spectrum rows are dropped before any sound is. `--fps 10` or `--fft-size 2048` halves the
+  spectrum's part.
+- **The server's processor:** 2 % of one core at 2 MS/s, at most 15 % at 20 MS/s (measured on the
+  development PC, not on the laptop).
+
 ### Check the stream without the app
 
 `tools/listen.py` plays the sound through `aplay` (package `alsa-utils`), prints the
@@ -294,7 +314,8 @@ python3 tools/listen.py --host SERVER_ADDRESS --send mode=fm --send frequency=98
 ```
 
 `--send` accepts `frequency`, `mode`, `bandwidth`, `squelch` (a level in dB, or `off`),
-`spectrum` (`on` or `off`), `seek` (`on`: tune to the next station up the band), and the [radio controls](#radio-controls), such as `rf_gain`.
+`spectrum` (`on` or `off`), `view` (`view=7100000,7300000`: the part of the spectrum to look at;
+`off`: all of it), `seek` (`on`: tune to the next station up the band), and the [radio controls](#radio-controls), such as `rf_gain`.
 
 ## Radio controls
 
@@ -330,7 +351,8 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `receiver` | Audio of every mode from synthetic IQ, neighbouring stations, squelch, live changes |
 | `rds` | RDS from bits and through FM: errors, noise, a radio whose clock or tuning is off, changing texts |
-| `stream` | Spectrum rows; the app connection: stalled, replaced, busy port |
+| `signals` | Where the signals in the spectrum are, in every mode: weak ones beside strong ones, none in noise, the radio's own line removed |
+| `stream` | Spectrum rows, whole and zoomed; the app connection: slow, stalled, replaced, busy port |
 | `seeker` | Finding stations on simulated bands: weak, close together, none at all, echoes of a strong one |
 | `controls` | Reading the control lists of the SDRplay and the HackRF |
 | `end_to_end` | (Linux only) The whole chain with a simulated radio: every command, reconnection, errors |
@@ -384,7 +406,7 @@ and change settings. Only use them on a network you trust.
 1. Receive, demodulate, record (done, 0.1.0)
 2. Stream audio and spectrum, with a Godot client script (done, 0.2.0)
 3. Control from the app (done, 0.3.0); FM, RDS and the choice of SDR (done, not yet released)
-4. Spectrum zoom for the big screen
+4. The big screen: live spectrum, zoom and signals (done, not yet released; the settings pages come next)
 5. The Quest app: [vrsdr-game](https://github.com/barbless1/vrsdr-game)
 
 ## Licence

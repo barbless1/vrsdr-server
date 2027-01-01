@@ -12,8 +12,10 @@ namespace vrsdr {
 
 class StreamServer {
 public:
-    // Audio and spectrum are dropped beyond this backlog (about half a second).
+    // Audio is dropped beyond this backlog (about half a second).
     static constexpr size_t MAX_BACKLOG = 64 * 1024;
+    // Spectrum rows are dropped much earlier: on a slow link, the sound comes first.
+    static constexpr size_t MAX_BACKLOG_FOR_ROWS = 16 * 1024;
 
     // Port 0 picks a free port. Throws std::runtime_error if it cannot listen.
     StreamServer(const std::string& address, uint16_t port);
@@ -37,8 +39,9 @@ public:
     void sendError(const std::string& json);  // never dropped
     void sendRds(const std::string& json);    // never dropped
     void sendAudio(const float* samples, size_t count); // converted to int16
-    void sendSpectrum(const std::vector<uint8_t>& row);
+    void sendSpectrum(double lowHz, double highHz, const std::vector<uint8_t>& row);
     void sendAudioSpectrum(const std::vector<uint8_t>& row, float topHz);
+    void sendSignals(const std::string& json);
     void sendLevel(float db, bool squelchOpen);
 
 private:

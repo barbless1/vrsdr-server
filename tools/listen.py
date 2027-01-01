@@ -7,6 +7,7 @@
 
     --send frequency=9700000 --send mode=usb --send squelch=-60 --send squelch=off
     --send spectrum=off --send rf_gain=30 --send agc=on --send bandwidth=6000
+    --send view=7100000,7300000 (the part of the spectrum to look at; view=off: all of it)
     --send seek=on    (tunes to the next station up the band)
 """
 import argparse
@@ -16,11 +17,11 @@ import struct
 import sys
 import time
 
-VERSION = 5
+VERSION = 6
 MSG_STATUS, MSG_AUDIO, MSG_SPECTRUM, MSG_LEVEL, MSG_ERROR, MSG_RDS = 1, 2, 3, 4, 5, 6
-MSG_AUDIO_SPECTRUM = 7
+MSG_AUDIO_SPECTRUM, MSG_SIGNALS = 7, 8
 MSG_COMMAND = 1
-SETTINGS = ("frequency", "mode", "bandwidth", "squelch", "spectrum", "seek")
+SETTINGS = ("frequency", "mode", "bandwidth", "squelch", "spectrum", "view", "seek")
 
 
 def read_exact(sock, size):
@@ -63,7 +64,9 @@ def command_from(text):
     if value in ("on", "true"):
         value = True
     elif value in ("off", "false"):
-        value = None if name == "squelch" else False
+        value = None if name in ("squelch", "view") else False
+    elif name == "view":
+        value = [float(part) for part in value.split(",")]
     else:
         try:
             value = float(value)
@@ -74,10 +77,16 @@ def command_from(text):
     return {"set": "control", "id": name, "value": value}
 
 
-def peak(status, row):
-    """Frequency (Hz) and level (dB) of the strongest spectrum bin."""
+def spectrum_row(payload):
+    """Returns (lowest Hz, highest Hz, levels) of a spectrum message."""
+    return (*struct.unpack_from("<dd", payload), payload[16:])
+
+
+def peak(status, payload):
+    """Frequency (Hz) and level (dB) of the strongest point of a spectrum message."""
+    low, high, row = spectrum_row(payload)
     index = max(range(len(row)), key=row.__getitem__)
-    frequency = status["center_hz"] + (index - len(row) / 2) * status["span_hz"] / len(row)
+    frequency = low + index * (high - low) / len(row)
     level = status["db_min"] + row[index] / 255 * (status["db_max"] - status["db_min"])
     return frequency, level
 

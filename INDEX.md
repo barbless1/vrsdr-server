@@ -32,6 +32,10 @@ vrsdr-server/
 │   ├── rds.cpp
 │   ├── spectrum.h          IQ to spectrum rows
 │   ├── spectrum.cpp
+│   ├── spectrum_view.h     rows for the big screen: a chosen part
+│   ├── spectrum_view.cpp
+│   ├── signal_finder.h     where the signals in those rows are
+│   ├── signal_finder.cpp
 │   ├── stream_protocol.h   app wire format
 │   ├── stream_server.h     app connection
 │   ├── stream_server.cpp
@@ -44,6 +48,7 @@ vrsdr-server/
     ├── test_rds.cpp        RDS from bits, and through a simulated FM station
     ├── test_stream.cpp     spectrum rows and the app connection
     ├── test_seeker.cpp     finding stations on simulated bands
+    ├── test_signals.cpp    signals in the rows of the big screen
     ├── test_controls.cpp   reading the radio's control list
     └── e2e_test.py         whole chain with a simulated radio
 ```
@@ -62,12 +67,14 @@ vrsdr-server/
 | `src/seeker.*` | Looks at a band window by window for the next station | `Seeker`, `bandAround`, `shapeOf` (thresholds), `AM_BANDS`, `SSB_BANDS` |
 | `src/audio_spectrum.*` | FFT of the sound (2048 points, 20 rows a second), stretched to 256 bins | `AudioSpectrum` |
 | `src/rds.*` | 57 kHz subcarrier to bits, bits to information | `RdsReceiver`, `RdsDecoder`, `RdsInfo`, `rdsTypeName` |
-| `src/spectrum.*` | Windowed FFT, dB, one byte per bin | `Spectrum` |
+| `src/spectrum.*` | Windowed FFT, dB, one byte per bin; for the search and the sound | `Spectrum` |
+| `src/spectrum_view.*` | The part of the spectrum the app looks at, always with the same number of points | `SpectrumView`, `show`, `USABLE`, `MAX_TRANSFORMS`, `MAX_LOOK_SECONDS` |
+| `src/signal_finder.*` | The signals in those rows, the level of the noise | `SignalFinder`, `find`, `APART` |
 | `src/stream_protocol.h` | Message types between server and app | namespace `vrsdr::stream` |
 | `src/stream_server.*` | Non-blocking TCP server for one app | `StreamServer` |
 | `src/wav_writer.*` | 16-bit mono WAV, header completed on close | `WavWriter` |
 | `tools/listen.py` | Terminal client, also used by the end-to-end test | `read_message`, `parse_status`, `send_command`, `peak` |
-| `tests/e2e_test.py` | Fake `rtl_tcp` radio plus a real SDR++ Server | `FakeRadio`, `AppLink`, `check_streaming`, `check_controls`, `check_rds`, `check_seek`, `check_source` (SDR++'s Network source is the second radio) |
+| `tests/e2e_test.py` | Fake `rtl_tcp` radio plus a real SDR++ Server | `FakeRadio`, `AppLink`, `check_streaming`, `check_controls`, `check_rds`, `check_seek`, `check_view`, `check_source` (SDR++'s Network source is the second radio) |
 
 The `vrsdr_core` library holds everything in `src/` except `main.cpp`, so tests can
 link it.
@@ -82,7 +89,7 @@ link it.
    and sends what is pending. `Radio::runCommands` carries the commands out.
 4. For each baseband packet: `decodeBaseband` -> `Radio::process` (`Receiver`) ->
    multiply by `OUTPUT_GAIN` (0.5) -> `WavWriter::write` and
-   `StreamServer::sendAudio`. While an app is connected, the IQ also goes to the spectrum,
+   `StreamServer::sendAudio`. While an app is connected, the IQ also goes to `SpectrumView`,
    and the level is sent 10 times a second.
 5. When anything changed, the new status is sent; the same for the RDS information.
 6. On Ctrl+C or at the length limit, `stopAndClose` sends stop and drains the socket.
@@ -119,13 +126,33 @@ caught in `main`; a refused command is reported to the app.
   read. So all sockets are non-blocking, and `SdrppClient::receive` waits in slices of 0.1 s.
   `SO_REUSEADDR` is not used there: it would let two servers share a port. When the console
   window is closed, `onConsoleEvent` waits until the WAV file is completed.
+- **Spectrum** (`SpectrumView`): the app chooses a window in absolute Hz, and it stays there while
+  the radio moves. A narrow window is shifted to the middle and decimated by a power of two
+  (SDR++'s `PowerDecimator`, of which the central 84 % is flat), so the FFT stays small: 32768
+  points at most. Each point is the mean power over its width, not the strongest value, which
+  would draw stripes in the noise. A wide window averages up to 16 transforms per row, which
+  makes the noise calm; a narrow one needs up to 0.2 s of signal, so its rows overlap.
+  After a change of window the rows go on, coarse at first, so that a zoom by hand moves.
+- **Where the radio is** (`Radio::bestCenter`): with a window, where it receives most of it, the channel
+  within 40 % of the sample rate from the centre (`ROOMY_SPAN`; it is retuned only beyond 45 %, so a slow
+  turn of the knob does not retune it at every step) and beside the radio's own spike. `coverView` retunes
+  for a window only if that gains 4 % of it: each time, sound and picture miss a moment. Not during a search.
+- **The radio's own spike** at the exact centre is a constant (measured on the HackRF: exactly the shape of the
+  FFT window, 37 dB over the noise). `SpectrumView::removeSpike` subtracts it, and the three points under it
+  get the level of their neighbours.
+- **Signals** (`SignalFinder`): the rows averaged over about a second. A signal is above the noise, the strongest of
+  its surroundings, at least 1 degree of the app's screen from the next, and at its channel's frequency if the
+  picture is fine enough to tell. What was reported keeps its exact frequency and may be 4 dB fainter: a
+  signal that wavered would retune the radio through the orb. It uses `shapeOf` and `bandAround` of the search.
+- **Retuning the radio** goes through `Radio::tuneRadio`: the spectrum then skips 0.2 s, or the
+  first rows would show the signals of the old frequency at the new one.
 - **Squelch:** measured on the filtered channel, applied to the audio. It closes after
   0.3 s more than 2 dB below the threshold.
 - **Dead links:** the server always sends audio, zeros when squelched, so the Godot client
   reconnects after `SILENCE_SECONDS` (6) without data. The server itself gives up on
   SDR++ Server after 5 s.
 
-## Stream between server and app (protocol version 5)
+## Stream between server and app (protocol version 6)
 
 TCP, little-endian. A message is `u32 type`, `u32 length` (payload only), payload.
 
@@ -133,17 +160,22 @@ TCP, little-endian. A message is `u32 type`, `u32 length` (payload only), payloa
 |---|---|---|
 | 1 | status | JSON, below. On connect and after any change |
 | 2 | audio | int16 mono samples at `audio_rate` |
-| 3 | spectrum | one byte per bin, lowest frequency first |
+| 3 | spectrum | f64 lowest and f64 highest frequency in Hz, then `fft_size` bytes, lowest frequency first |
 | 4 | level | f32 channel level in dB, u32 squelch open |
 | 5 | error | JSON `{"error": "..."}` |
 | 6 | RDS | JSON, below, or `null`. On connect and after any change |
+| 8 | signals | JSON, below. Twice a second while the spectrum is on |
 | 7 | audio spectrum | f32 highest frequency in Hz, then 256 bytes from 0 Hz, on the scale of 3 |
 
 Status keys: `protocol`, `ack` (number of the last command handled), `audio_rate`,
 `station_hz`, `center_hz`, `span_hz`, `mode`, `bandwidth_hz`, `bandwidth_min_hz`,
-`bandwidth_max_hz`, `squelch_db` (null: off), `spectrum`, `fft_size`, `db_min`, `db_max`,
+`bandwidth_max_hz`, `squelch_db` (null: off), `spectrum`, `view_hz` (`[lowest, highest]`, null: all that is received),
+`fft_size` (points in a spectrum row), `db_min`, `db_max`,
 `controls`, `seeking` (looking for a station), `found_hz` (what the last search found; null once
 tuned elsewhere).
+
+Signals keys: `hz` (at most 48, as the receiver would be tuned to them), `noise_db` and `top_db` (levels
+of single points: the noise, and the strongest; both 0 if the radio receives nothing of the window).
 
 RDS keys: `pi` (4 hex digits), `name`, `text`, `type`, `type_name`, `tp`, `ta`, `time`.
 
@@ -158,13 +190,17 @@ App to server, type 1, at most 4 KB of JSON:
 {"set": "control", "id": "rf_gain", "position": 0.5, "seq": 8}
 ```
 
-`set` is `frequency`, `mode`, `bandwidth`, `squelch`, `spectrum`, `seek` (true or false) or `control`. A control
+`set` is `frequency`, `mode`, `bandwidth`, `squelch`, `spectrum`, `view` (`[lowest, highest]` in Hz, at
+least 10 kHz apart, or null), `seek` (true or false) or `control`. A control
 takes `value`, or `position` (0 to 1). `seq` is echoed back as `ack`.
 
-Bin `i` of `N` is at `center_hz + (i - N/2) * span_hz / N`. 0 dB is full scale.
+Point `i` of `N` is at `lowest + i * (highest - lowest) / N`. 0 dB is full scale. Byte 0 also means
+that the radio does not receive there. Each row carries its own range, because the status and the
+rows do not change at the same moment. A new app starts with the whole spectrum.
 
 Limits that keep delay low: the server drops whole audio, spectrum or level messages once
-64 KiB is waiting (`MAX_BACKLOG`). Status, errors and RDS are never dropped: they are sent
+64 KiB is waiting (`MAX_BACKLOG`), and rows of both spectra already at 16 KiB
+(`MAX_BACKLOG_FOR_ROWS`), so that a slow link costs the picture before the sound. Status, errors and RDS are never dropped: they are sent
 only when something changes, so a lost one would leave the app wrong for good. The Godot client keeps at most `MAX_DELAY_SECONDS` (0.3) of
 audio waiting and starts playing again after collecting `CUSHION_SECONDS` (0.1).
 

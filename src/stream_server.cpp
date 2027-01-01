@@ -127,6 +127,9 @@ void StreamServer::queue(stream::MessageType type, const void* data, size_t size
     const bool mustArrive = type == stream::MSG_STATUS || type == stream::MSG_ERROR ||
                             type == stream::MSG_RDS;
     if (!mustArrive && backlog.size() + stream::HEADER_SIZE + size > MAX_BACKLOG) { return; }
+    const bool isRow = type == stream::MSG_SPECTRUM || type == stream::MSG_AUDIO_SPECTRUM ||
+                       type == stream::MSG_SIGNALS;
+    if (isRow && backlog.size() > MAX_BACKLOG_FOR_ROWS) { return; }
 
     append(backlog, static_cast<uint32_t>(type));
     append(backlog, static_cast<uint32_t>(size));
@@ -146,6 +149,10 @@ void StreamServer::sendError(const std::string& json) {
 
 void StreamServer::sendRds(const std::string& json) {
     queue(stream::MSG_RDS, json.data(), json.size());
+}
+
+void StreamServer::sendSignals(const std::string& json) {
+    queue(stream::MSG_SIGNALS, json.data(), json.size());
 }
 
 void StreamServer::sendLevel(float db, bool squelchOpen) {
@@ -170,8 +177,13 @@ void StreamServer::sendAudio(const float* samples, size_t count) {
     }
 }
 
-void StreamServer::sendSpectrum(const std::vector<uint8_t>& row) {
-    queue(stream::MSG_SPECTRUM, row.data(), row.size());
+void StreamServer::sendSpectrum(double lowHz, double highHz, const std::vector<uint8_t>& row) {
+    std::vector<uint8_t> payload;
+    payload.reserve(2 * sizeof(double) + row.size());
+    append(payload, lowHz);
+    append(payload, highHz);
+    payload.insert(payload.end(), row.begin(), row.end());
+    queue(stream::MSG_SPECTRUM, payload.data(), payload.size());
 }
 
 void StreamServer::sendAudioSpectrum(const std::vector<uint8_t>& row, float topHz) {

@@ -102,17 +102,48 @@ VR and finds it natural. New and only tested with simulated hands and radios: th
   nor on a real aerial, where the thresholds (`shapeOf`) may need adjusting. The memory is lost
   when the app closes. Model: `make_scanner.py`.
 - Two items never share a place (`clearance` in `portable_radio.gd`).
+- The shack, `shack/shack.tscn` (`make_shack.py`; app README, "The shack"): 10 x 6 m, two rooms, two
+  working doors, late-afternoon light baked into `light.png`. The owner has seen it in the headset: "it feels
+  good". The room behind the door is for the spectrum: a small dark
+  theatre with acoustic foam, a midnight blue carpet (not red: the owner did not like it) and no windows (2027-01-01). Two faces in
+  the same plane flicker, often black (the owner saw it at the terrace's edge, 2027-01-01): the `shack` test finds them. Next: tuning on the Quest.
+- Around it, a clearing above Chamonix with the real skyline (`forest/`, `make_forest.py`,
+  `make_mountains.py`), and the aerials (`antennas/`, `make_antennas.py`; `Yagi`, `Vertical` and `Dipole` are nodes
+  of their own); app README, "The forest and the aerials". Checked in pictures and with simulated
+  walking, not yet in the headset; about 200,000 triangles in view, speed on the Quest not measured.
+  Later, when the owner asks: an imaginary system to choose the best aerial for the situation.
+  Unshaded materials in the Compatibility renderer show their numbers without conversion from linear light:
+  see `shown()` in `outdoors.gdshaderinc`.
+- The rotor, `rotor/rotor.tscn` (`rotor_box.gd`, `make_rotor.py`), stands left of the receiver: one turn of the
+  knob is 10 degrees, the yagi follows at 5 degrees per second (both asked for by the owner), the needle shows its
+  true bearing. Tested with a simulated hand, not yet in the headset. It does not change the reception.
+- Walking (left stick), turning (right stick) and the chair, `chair/chair.tscn` (`chair.gd`,
+  `make_chair.py`; app README, "Moving about"): tested with simulated controllers, not yet in the
+  headset. The owner plays seated and set the height of `XROrigin3D` by hand: leave it alone.
 - **Next (asked for 2026-12-31): the spectrum room**, a big room with a curved radio spectrum
   around the player, the other part of the shack. The server computes; `waterfall.gdshader`
-  (rows used in turns, one texture updated in place) is meant to be reused.
+  (rows used in turns, one texture updated in place) is meant to be reused. Done: the horseshoe screen
+  (`spectrum_room/spectrum_room.tscn`, `make_spectrum_screen.py`; 300 degrees, 2 m high, chosen by the owner) stands in the room, solid;
+  the magnetic orb (`magnet_orb.gd`) and the European band plan on the floor (`band_floor.gd`, from the CEPT's ECA table); the live spectrum (2027-01-01,
+  below); the panel on the left wrist (`wrist_panel.gd`, asked for 2027-01-01: appears after looking at the wrist for 1 s; modes, typed
+  frequency, full bandwidth). Orb, panel and receiver follow each other through `VRsdrClient`. The owner finds the panel great. Headphones
+  (`headphones/headphones.tscn`, `headphones.gd`, `make_headphones.py`; a DT 990, asked for 2027-01-01) hang beside the door: grip them, bring them to the
+  head, let go, and the radio is in the ears everywhere, switched over by `room_speaker.gd`; tested with simulated hands and measured sound, not yet in
+  the headset. Loose things in this room are on render layer 2, or the sun of the other room lights them through the wall. The owner wants this room calm
+  (2027-01-01): no glow, no trail, no bending of the picture, nothing on the floor that follows the orb. To do, in
+  the owner's order: the panel's pages
+  RX settings, Spectrum settings and Frequency memory (dimmed until they work). Later: zoom with both hands.
+- **The live spectrum** (protocol 6: `SpectrumView`, `SignalFinder`; `spectrum_room.gd`): the app asks for the part on the screen, the server sends
+  4096 points of it 20 times a second, and the signals for the orb twice a second. "Full bandwidth" zooms, and raises the sample rate if it must.
+  Nothing is sent while nobody is in the room. Tested with simulated radios and seen in pictures; not yet with the HackRF, not in the headset, and its
+  cost on the Quest (one upload of 4096 x 192 bytes, 20 times a second) is not measured.
 - The RSP1 cannot work on the Arch PC (no SDRplay module in its SDR++).
 - Then: the RSP1 on the Fedora laptop (AGC, IF gain, shortwave).
 - Details and the reasons for the FM numbers: `INDEX.md`, "Receiver chain".
 
 ## After that
 
-1. Spectrum zoom (the app asks for a frequency window, the server computes it).
-2. The Quest app itself.
+1. The Quest app itself.
 
 ## The app the owner wants (design guidelines)
 

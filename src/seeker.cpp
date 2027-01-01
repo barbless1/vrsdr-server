@@ -12,16 +12,7 @@ constexpr double USABLE_SPAN = 0.4;     // of the sample rate, each side: filter
 constexpr double SETTLE_SECONDS = 0.3;  // IQ on its way from the old frequency
 constexpr double ALWAYS = 1e6;          // rows per second: one after the other
 
-// How a station looks in the spectrum.
-struct Shape {
-    double width;     // Hz, the part that is measured
-    double side;      // its middle, from the station's frequency
-    double apart;     // no two stations are closer: only the strongest counts
-    double overNoise; // dB, in that width
-    double range;     // dB below the strongest in view; fainter ones are its echoes in the radio
-    double carrier;   // dB over what is just beside it; 0: need not have one
-    double seconds;   // measured for so long
-};
+} // namespace
 
 Shape shapeOf(Mode mode) {
     switch (mode) {
@@ -31,6 +22,8 @@ Shape shapeOf(Mode mode) {
     default: return { 2400, -1500, 3000, 8, 60, 0, 0.4 };
     }
 }
+
+namespace {
 
 constexpr Band FM_BAND = { 87.5e6, 108e6, 100e3 };
 

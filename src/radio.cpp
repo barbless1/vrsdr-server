@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <json.hpp> // nlohmann/json, shipped with SDR++
 
+#include "spectrum.h"
 #include "stream_protocol.h"
 
 namespace vrsdr {
@@ -15,8 +16,11 @@ using nlohmann::json;
 namespace {
 
 constexpr double USABLE_SPAN = 0.45; // of the sample rate, each side of the centre
+constexpr double ROOMY_SPAN = 0.40;  // after retuning: the next step must not retune it again
+constexpr double WORTH_IT = 0.04;    // of the view
 constexpr auto REPLY_TIMEOUT = std::chrono::seconds(2);
 constexpr double LANDING_SECONDS = 0.2;
+constexpr double MAX_VIEW_HZ = 1e11; // only keeps the numbers sane
 constexpr const char* MODE_NAMES[] = { "am", "usb", "lsb", "fm" }; // in Mode's order
 
 // Where the channel lies around the station, in bandwidths: its centre.
@@ -32,7 +36,7 @@ double numberFrom(const json& j, const char* what) {
 } // namespace
 
 Radio::Radio(SdrppClient& sdr, const RadioConfig& config, double sampleRate)
-    : sdr(sdr), config(config), sampleRate(sampleRate), stationHz(config.station) {
+    : sdr(sdr), config(config), sampleRate(sampleRate), stationHz(config.station), finder(config.fps) {
     checkStation(stationHz);
     const double bandwidth =
         config.bandwidth > 0 ? config.bandwidth : modeInfo(config.mode).defaultBandwidth;
@@ -40,6 +44,8 @@ Radio::Radio(SdrppClient& sdr, const RadioConfig& config, double sampleRate)
         config.offset ? *config.offset : defaultOffset(bandwidth, config.mode);
     centerHz = stationHz - offset;
     rebuild(config.mode, config.bandwidth);
+    spectrum = std::make_unique<SpectrumView>(config.fftSize, sampleRate, config.fps);
+    aimSpectrum();
 }
 
 void Radio::checkStation(double hz) {
@@ -56,7 +62,38 @@ double Radio::defaultOffset(double bandwidth, Mode mode) const {
     return std::min({ 100000.0, sampleRate / 4.0, std::max(0.0, room), stationHz - MIN_HZ });
 }
 
-// Replaces the receiver and spectrum; used at start and when mode or rate change.
+// Where the radio should be. While a part of the spectrum is being watched: where it receives as
+// much as possible of it, with the station safely inside and beside the radio's own spike.
+double Radio::bestCenter(double bandwidth, Mode mode) const {
+    const double usual = defaultOffset(bandwidth, mode);
+    if (!view) { return stationHz - usual; }
+    const double side = channelSide(mode) * bandwidth;
+    const double limit = ROOMY_SPAN * sampleRate - bandwidth / 2.0;
+    if (limit < std::abs(usual + side)) { return stationHz - usual; } // it hardly fits at all
+    const double beside = std::min(usual, sampleRate / 20.0);
+    double offset = stationHz - (view->first + view->second) / 2.0;
+    if (std::abs(offset) < beside) { offset = offset < 0 ? -beside : beside; }
+    offset = std::clamp(offset, -limit - side, limit - side);
+    return stationHz - std::min(offset, stationHz - MIN_HZ);
+}
+
+// How many Hz of the view a radio at this frequency does not receive.
+double Radio::missing(double center) const {
+    const double low = std::max(view->first, center - sampleRate / 2.0);
+    const double high = std::min(view->second, center + sampleRate / 2.0);
+    return view->second - view->first - std::max(0.0, high - low);
+}
+
+// Retunes the radio if much more of the view could be received. Sound and picture miss a
+// moment then, so not for a little. The caller moves the receiver to the new offset.
+void Radio::coverView() {
+    if (!view || seeker) { return; }
+    const ReceiverSettings& now = receiver->settings();
+    const double best = bestCenter(now.bandwidth, now.mode);
+    if (missing(centerHz) - missing(best) > WORTH_IT * (view->second - view->first)) { tuneRadio(best); }
+}
+
+// Replaces the receiver; used at start and when mode or rate change.
 void Radio::rebuild(Mode mode, double bandwidth) {
     ReceiverSettings settings;
     settings.mode = mode;
@@ -67,7 +104,22 @@ void Radio::rebuild(Mode mode, double bandwidth) {
     next->setSquelch(squelch);
     receiver = std::move(next);
     rdsStationHz = stationHz;
-    spectrum = std::make_unique<Spectrum>(config.fftSize, sampleRate, config.fps);
+}
+
+// Everything that changes the radio's frequency goes through here: the spectrum has to know.
+void Radio::tuneRadio(double hz) {
+    centerHz = hz;
+    sdr.setFrequency(centerHz);
+    settling = static_cast<size_t>(LANDING_SECONDS * sampleRate);
+    spectrum->clear();
+    finder.reset();
+    aimSpectrum();
+}
+
+void Radio::aimSpectrum() {
+    finder.reset();
+    if (view) { spectrum->show(centerHz, view->first, view->second); }
+    else { spectrum->show(centerHz, centerHz - sampleRate / 2, centerHz + sampleRate / 2); }
 }
 
 void Radio::start() {
@@ -118,8 +170,7 @@ bool Radio::fits(double offset, double bandwidth, Mode mode) const {
 // Retunes the radio if the station, received like this, would leave the spectrum.
 void Radio::keepInSpectrum(double bandwidth, Mode mode) {
     if (fits(stationHz - centerHz, bandwidth, mode)) { return; }
-    centerHz = stationHz - defaultOffset(bandwidth, mode);
-    sdr.setFrequency(centerHz);
+    tuneRadio(bestCenter(bandwidth, mode));
 }
 
 // Moves the receiver inside the spectrum, or the radio when the station is outside.
@@ -127,6 +178,7 @@ void Radio::tune(double hz) {
     const ReceiverSettings& now = receiver->settings();
     stationHz = hz;
     keepInSpectrum(now.bandwidth, now.mode);
+    coverView();
     receiver->setStationOffset(stationHz - centerHz);
     if (std::abs(stationHz - rdsStationHz) >= RDS_KEEP_HZ) {
         receiver->resetRds();
@@ -145,8 +197,7 @@ void Radio::startSeek() {
 
 void Radio::followSeeker() {
     stationHz = seeker->at();
-    centerHz = seeker->center();
-    sdr.setFrequency(centerHz);
+    tuneRadio(seeker->center());
     changed = true;
 }
 
@@ -159,8 +210,7 @@ void Radio::stopSeek() {
 void Radio::land(double hz) {
     const ReceiverSettings now = receiver->settings();
     stationHz = hz;
-    centerHz = hz - defaultOffset(now.bandwidth, now.mode);
-    sdr.setFrequency(centerHz);
+    tuneRadio(bestCenter(now.bandwidth, now.mode));
     rebuild(now.mode, now.bandwidth); // nothing is left of the station before
     landing = static_cast<size_t>(LANDING_SECONDS * sampleRate);
     changed = true;
@@ -234,6 +284,24 @@ std::string Radio::apply(const std::string& text) {
         else if (what == "spectrum") {
             if (!value.is_boolean()) { throw std::invalid_argument("spectrum needs true or false"); }
             spectrumOn = value.get<bool>();
+            spectrum->clear();
+        }
+        else if (what == "view") {
+            if (value.is_null()) { view.reset(); }
+            else {
+                if (!value.is_array() || value.size() != 2) {
+                    throw std::invalid_argument("view needs [lowest, highest] in Hz, or null");
+                }
+                const double low = numberFrom(value[0], "view"), high = numberFrom(value[1], "view");
+                if (!(std::abs(low) <= MAX_VIEW_HZ && std::abs(high) <= MAX_VIEW_HZ &&
+                      high - low >= SpectrumView::MIN_WIDTH)) {
+                    throw std::invalid_argument("view must be at least 10 kHz wide");
+                }
+                view = { low, high };
+            }
+            aimSpectrum();
+            coverView();
+            receiver->setStationOffset(stationHz - centerHz);
         }
         else if (what == "seek") {
             if (!value.is_boolean()) { throw std::invalid_argument("seek needs true or false"); }
@@ -290,7 +358,7 @@ void Radio::setControl(const std::string& key, const double* value, const double
     sdr.sendControlAction(action);
     expectControls();
     if (restart) {
-        if (control.role == "source") { sdr.setFrequency(centerHz); } // new to this SDR
+        if (control.role == "source") { tuneRadio(centerHz); } // new to this SDR
         sdr.start();
         askForControls(); // greyed-out states depend on the radio running
     }
@@ -319,6 +387,9 @@ void Radio::sampleRateChanged(double rate) {
     }
     sampleRate = rate;
     changed = true;
+    spectrum = std::make_unique<SpectrumView>(config.fftSize, sampleRate, config.fps);
+    settling = 0;
+    aimSpectrum();
     if (seeker) {
         seeker.reset();
         stationHz = seekFromHz;
@@ -334,6 +405,7 @@ void Radio::sampleRateChanged(double rate) {
         bandwidth = modeInfo(mode).defaultBandwidth;
     }
     keepInSpectrum(bandwidth, mode);
+    coverView();
     rebuild(mode, bandwidth);
 }
 
@@ -380,6 +452,8 @@ void Radio::silence(size_t count, std::vector<float>& audio) {
 void Radio::appConnected() {
     stopSeek();
     spectrumOn = true;
+    view.reset();
+    aimSpectrum();
     acknowledged = 0;
     queued.clear();
     askForControls(); // show the radio's settings as they are now
@@ -396,6 +470,19 @@ bool Radio::takeRdsChanged() {
     if (receiver->rds() == rdsReported) { return false; }
     rdsReported = receiver->rds();
     return true;
+}
+
+void Radio::findSignals() {
+    const SignalFinder::Report r =
+        finder.find(receiver->settings().mode, spectrum->lowHz(), spectrum->highHz());
+    signalsJson = json({ { "noise_db", r.noiseDb }, { "top_db", r.topDb }, { "hz", r.hz } }).dump();
+    signalsNew = true;
+}
+
+bool Radio::takeSignals() {
+    const bool was = signalsNew;
+    signalsNew = false;
+    return was;
 }
 
 std::string Radio::rds() const {
@@ -448,6 +535,7 @@ std::string Radio::status() const {
         { "bandwidth_max_hz", info.maxBandwidth },
         { "squelch_db", squelch ? json(*squelch) : json(nullptr) },
         { "spectrum", spectrumOn },
+        { "view_hz", view ? json::array({ view->first, view->second }) : json(nullptr) },
         { "seeking", seeker != nullptr },
         { "found_hz", foundHz ? json(*foundHz) : json(nullptr) },
         { "fft_size", config.fftSize },

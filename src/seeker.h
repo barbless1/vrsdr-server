@@ -9,6 +9,18 @@
 
 namespace vrsdr {
 
+// How a station looks in the spectrum.
+struct Shape {
+    double width;     // Hz, the part that is measured
+    double side;      // its middle, from the station's frequency
+    double apart;     // no two stations are closer: only the strongest counts
+    double overNoise; // dB, in that width
+    double range;     // dB below the strongest in view; fainter ones are its echoes in the radio
+    double carrier;   // dB over what is just beside it; 0: need not have one
+    double seconds;   // measured for so long
+};
+Shape shapeOf(Mode mode);
+
 struct Band {
     double low, high; // first and last channel, Hz
     double step;      // between channels, Hz

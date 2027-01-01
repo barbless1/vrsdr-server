@@ -41,8 +41,10 @@ add_library(vrsdr_core STATIC
     src/receiver.cpp
     src/sdrpp_client.cpp
     src/seeker.cpp
+    src/signal_finder.cpp
     src/source_controls.cpp
     src/spectrum.cpp
+    src/spectrum_view.cpp
     src/stream_server.cpp
     src/wav_writer.cpp)
 target_include_directories(vrsdr_core PUBLIC src)
@@ -90,6 +92,12 @@ if(BUILD_TESTING)
     target_compile_options(test_seeker PRIVATE -Wall -Wextra)
     add_test(NAME seeker COMMAND test_seeker)
     set_tests_properties(seeker PROPERTIES TIMEOUT 120)
+
+    add_executable(test_signals tests/test_signals.cpp)
+    target_link_libraries(test_signals PRIVATE vrsdr_core)
+    target_compile_options(test_signals PRIVATE -Wall -Wextra)
+    add_test(NAME signals COMMAND test_signals)
+    set_tests_properties(signals PROPERTIES TIMEOUT 120)
 
     add_executable(test_stream tests/test_stream.cpp)
     target_link_libraries(test_stream PRIVATE vrsdr_core)

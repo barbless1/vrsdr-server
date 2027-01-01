@@ -20,6 +20,7 @@
 #endif
 
 #include "audio_spectrum.h"
+#include "spectrum.h"
 #include "radio.h"
 #include "sdrpp_client.h"
 #include "stream_server.h"
@@ -76,7 +77,8 @@ const char* USAGE =
     "  --seconds S       stop after S seconds of audio (default: until Ctrl+C)\n"
     "  --listen PORT     stream audio and spectrum to the app on this port (e.g. 5260)\n"
     "  --bind ADDR       address to listen on (default 0.0.0.0, every interface)\n"
-    "  --fft-size N      spectrum bins, a power of two from 256 to 8192 (default 2048)\n"
+    "  --fft-size N      points in a spectrum row, a power of two from 256 to\n"
+    "                    8192 (default 4096)\n"
     "  --fps R           spectrum rows per second, 1 to 60 (default 20)\n"
     "  --out FILE        WAV file (default vrsdr.wav; with --listen, only if given)\n";
 
@@ -92,7 +94,7 @@ struct Options {
     std::string out;         // empty: no WAV file
     uint16_t listenPort = 0; // 0: no streaming
     std::string bind = "0.0.0.0";
-    size_t fftSize = 2048;
+    size_t fftSize = 4096;
     double fps = 20;
 };
 
@@ -288,9 +290,10 @@ int run(const Options& o) {
                 audioSpectrum.process(audio.data(), count, topHz, [&](const std::vector<uint8_t>& row) {
                     server->sendAudioSpectrum(row, static_cast<float>(topHz));
                 });
-                radio.spectrumRows(iq.data(), iq.size(), [&](const std::vector<uint8_t>& row) {
-                    server->sendSpectrum(row);
+                radio.spectrumRows(iq.data(), iq.size(), [&](double low, double high, const std::vector<uint8_t>& row) {
+                    server->sendSpectrum(low, high, row);
                 });
+                if (radio.takeSignals()) { server->sendSignals(radio.signals()); }
                 if (produced >= nextLevel) {
                     server->sendLevel(radio.levelDb(), radio.squelchOpen());
                     nextLevel = produced + levelEvery;
